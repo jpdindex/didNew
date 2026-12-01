@@ -4,22 +4,18 @@ import {
   Mesh, MeshBasicMaterial, PerspectiveCamera, Scene, SphereGeometry, Vector3, WebGLRenderer, type Material,
 } from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
+import { goalxDisplayGeometry } from '~/utils/goalxDisplay'
 
 type Point = { x: number; y: number; z: number }
 const props = defineProps<{
   points: Point[]; measuredPoints: Point[]; goalPoint: Point | null; goalX: number | null; goalCenterY: number | null
-  flightTime: number | null
+  flightTime: number | null; goalFaceX?: number
 }>()
 const container = ref<HTMLElement>()
 const failed = ref(false)
 const playback = ref<'idle' | 'playing' | 'ended'>('idle')
 const playTrajectory = ref<() => void>()
 let dispose: (() => void) | undefined
-
-function scenePoint(point: Point) {
-  // Match the screen-axis convention enabled in the ShotX viewer.
-  return new Vector3(point.x, point.z, (props.goalCenterY ?? 34) - point.y)
-}
 
 function renderTrajectory() {
   dispose?.()
@@ -28,8 +24,11 @@ function renderTrajectory() {
   playback.value = 'idle'
   playTrajectory.value = undefined
   const element = container.value
-  const points = props.points.filter(point => [point.x, point.y, point.z].every(Number.isFinite)).map(scenePoint)
-  const measured = props.measuredPoints.filter(point => [point.x, point.y, point.z].every(Number.isFinite)).map(scenePoint)
+  const display = goalxDisplayGeometry(props)
+  // TacticVibe map Y grows downward, toward positive scene Z (FootballX Broadcast).
+  const scenePoint = (point: Point) => new Vector3(point.x, point.z, point.y - display.goalCenterY)
+  const points = display.points.map(scenePoint)
+  const measured = display.measuredPoints.map(scenePoint)
   const framingPoints = points.length >= 2 ? points : measured
   if (!element || framingPoints.length < 2) return
   let renderer: WebGLRenderer
@@ -57,14 +56,14 @@ function renderTrajectory() {
   if (measured.length) {
     plot.add(new Points(new BufferGeometry().setFromPoints(measured), new PointsMaterial({ color: 0xd6e4e8, size: .28 })))
   }
-  const x = props.goalX ?? props.goalPoint?.x ?? (framingPoints.at(-1)!.x > framingPoints[0]!.x ? 105 : 0)
+  const x = display.goalX
   const inward = x > 52.5 ? -1 : 1
   line([
     new Vector3(x, 0, -3.66), new Vector3(x, 2.44, -3.66),
     new Vector3(x, 2.44, 3.66), new Vector3(x, 0, 3.66),
   ], 0xeaf2ff)
-  if (props.goalPoint) {
-    const point = scenePoint(props.goalPoint)
+  if (display.goalPoint) {
+    const point = scenePoint(display.goalPoint)
     plot.add(new Points(new BufferGeometry().setFromPoints([point]), new PointsMaterial({ color: 0xffca77, size: .48 })))
   }
 
@@ -153,7 +152,7 @@ function renderTrajectory() {
 }
 
 onMounted(renderTrajectory)
-watch(() => [props.points, props.measuredPoints, props.goalPoint, props.goalX, props.goalCenterY, props.flightTime], renderTrajectory, { flush: 'post' })
+watch(() => [props.points, props.measuredPoints, props.goalPoint, props.goalX, props.goalCenterY, props.flightTime, props.goalFaceX], renderTrajectory, { flush: 'post' })
 onBeforeUnmount(() => dispose?.())
 </script>
 

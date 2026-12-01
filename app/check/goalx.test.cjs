@@ -142,6 +142,42 @@ function setupBulkApproval(request){
   vm.runInContext(transformSync(functions+'\nglobalThis.apiTest={confirmBulkApproval,approveBulk}',{loader:'ts'}).code,context)
   return {state,controls:context.apiTest,patched,shown:()=>shown,closed:()=>closed}
 }
+
+test('3D display matches FootballX RL rotation and goal-face projection without changing saved estimates', () => {
+  const module = { exports: {} }
+  vm.runInNewContext(transformSync(fs.readFileSync('app/utils/goalxDisplay.ts', 'utf8'), {
+    loader: 'ts', format: 'cjs',
+  }).code, { module, exports: module.exports })
+  const display = module.exports.goalxDisplayGeometry
+  for (const goalX of [0, 105]) {
+    for (const faceX of [83, 164, 273.5, 436, 464]) {
+      const lateral = (faceX - 83) / 381 * 7.32 - 3.66
+      const points = [{ x: goalX ? 85 : 20, y: 21, z: 0 },
+        { x: goalX ? 95 : 10, y: (21 + 34 + lateral) / 2 + .4, z: .6 },
+        { x: goalX, y: 34 + lateral, z: 2.3 }]
+      const input = { points, measuredPoints: [points[0]], goalPoint: points[2], goalX, goalCenterY: 34, goalFaceX: faceX }
+      const before = JSON.stringify(input)
+      const result = display(input)
+      assert.equal(result.goalX, 0)
+      assert.equal(result.goalPoint.x, 0)
+      assert.ok(Math.abs(result.goalPoint.y - (34 - lateral)) < 1e-10)
+      assert.equal(result.points[0].x, 20)
+      assert.equal(result.points[0].y, goalX ? 47 : 21)
+      assert.equal(result.measuredPoints[0].y, result.points[0].y)
+      assert.deepEqual(Array.from(result.points, p => p.z), [0, .6, 2.3])
+      const bend = result.points[1].y - (result.points[0].y + result.points[2].y) / 2
+      assert.ok(Math.abs(bend - (goalX ? -.4 : .4)) < 1e-10)
+      assert.equal(JSON.stringify(input), before)
+    }
+  }
+  // ShotX measured-only trajectories rotate rigidly, with no DID goal-face projection.
+  const measured = display({ points: [], measuredPoints: [{ x: 85, y: 20, z: 1 }, { x: 105, y: 35, z: 2 }],
+    goalPoint: null, goalX: null, goalCenterY: 32 })
+  assert.equal(measured.goalX, 0)
+  assert.equal(measured.goalCenterY, 36)
+  assert.equal(measured.measuredPoints[0].y, 48)
+  assert.equal(measured.measuredPoints[1].y, 33)
+})
 test('confirmation does not write; confirmed approval batches current ranking and reports exclusions',async()=>{
   const calls=[]
   const test=setupBulkApproval(async(path,opts)=>{const goals=JSON.parse(opts.body).goals;calls.push(goals);return{results:goals.map(g=>({...g,status:g.recordId==='1'?'skipped':'approved',reason:'좌표 확인',analysis:{score:90}}))}})

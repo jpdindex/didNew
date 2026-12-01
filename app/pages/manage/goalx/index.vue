@@ -1123,7 +1123,7 @@ onBeforeUnmount(() => {
             <p class="muted">{{ draft.trajectory ? trajectoryLabels[draft.trajectory] : '궤적 유형 미선택' }} · 평가 기반 추정 궤적</p>
             <LazyGoalxGoalTrajectory v-if="estimatedPreview" :points="estimatedPreview.trajectory" :measured-points="[]"
               :goal-point="estimatedPreview.goalPoint" :goal-x="estimatedPreview.input.goalX" :goal-center-y="34"
-              :flight-time="estimatedPreview.input.timeToGoal" />
+              :flight-time="estimatedPreview.input.timeToGoal" :goal-face-x="estimatedPreview.input.shootPosX" />
             <p v-else class="muted">슈팅·골문 결과 좌표와 궤적 유형을 입력하면 3D 그래픽이 표시됩니다.</p>
             <dl v-if="estimatedPreview" class="measurements">
               <div><dt>추정 궤적 거리</dt><dd>{{ formatMetric(estimatedPreview.distance, 'm') }}</dd></div>
@@ -1208,6 +1208,7 @@ onBeforeUnmount(() => {
                 </button>
                 <template v-else>{{ column.label }}</template>
               </th>
+              <th v-if="canApproveRepresentative" scope="col">개별 승인</th>
             </tr>
           </thead>
           <tbody>
@@ -1234,6 +1235,11 @@ onBeforeUnmount(() => {
               </td>
               <td class="ranking-score">{{ goal.analystScore?.toLocaleString('ko-KR', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) ?? '—' }}</td>
               <td class="ranking-score"><strong>{{ goal.score == null ? '—' : goal.score.toLocaleString('ko-KR', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) }}</strong></td>
+              <td v-if="canApproveRepresentative">
+                <button type="button" :disabled="bulkApproving || approvingRepresentative" aria-haspopup="dialog" @click="openRepresentative(goal)">
+                  {{ goal.representative?.status === 'approved' ? '승인 검토' : goal.representative?.status === 'needs_review' ? '재승인' : '개별 승인' }}
+                </button>
+              </td>
             </tr>
           </tbody>
         </table>
@@ -1296,7 +1302,8 @@ onBeforeUnmount(() => {
             </fieldset>
             <template v-if="representativeEstimate">
               <LazyGoalxGoalTrajectory :points="representativeEstimate.trajectory" :measured-points="[]" :goal-point="representativeEstimate.goalPoint"
-                :goal-x="representativeEstimate.input.goalX" :goal-center-y="34" :flight-time="representativeEstimate.input.timeToGoal" />
+                :goal-x="representativeEstimate.input.goalX" :goal-center-y="34" :flight-time="representativeEstimate.input.timeToGoal"
+                :goal-face-x="representativeEstimate.input.shootPosX" />
               <dl class="measurements"><div><dt>대표 추정 거리</dt><dd>{{ formatMetric(representativeEstimate.distance, 'm') }}</dd></div>
                 <div><dt>대표 추정 평균 속도</dt><dd>{{ formatMetric(representativeEstimate.averageSpeed, 'km/h') }}</dd></div></dl>
             </template>
