@@ -10,6 +10,7 @@ from backend.system.system_firestore import BackendError, JpdDidData, get_settin
 from backend.system.system_kpi_rules import (
     KpiRecord,
     calculate_kpis,
+    calculate_team_kpi_1min,
     calculate_team_kpi_5min,
     reviewed_records,
     imported_raw_is_authoritative,
@@ -84,6 +85,7 @@ class BuildMatchRating:
         player_stats = self.data.list_player_stats(gm_id, side)
         if imported:
             player_stats = raw_player_kpis(calculation, player_stats)
+        half_end_seconds = {half: timing.seconds for half, timing in source.recording.halves.items()}
         request_body = {
             "gm_id": gm_id,
             "side": side,
@@ -95,10 +97,8 @@ class BuildMatchRating:
             "opponentTeamId": source.recording.opponentTeamId,
             "kpiVersion": source.recording.kpiVersion,
             "teamKpi": team_kpi,
-            "teamKpi5min": calculate_team_kpi_5min(records, {
-                half: timing.seconds
-                for half, timing in source.recording.halves.items()
-            }),
+            "teamKpi5min": calculate_team_kpi_5min(records, half_end_seconds),
+            "teamKpi1min": calculate_team_kpi_1min(records, half_end_seconds),
             "playerKpis": [
                 {field: stat.get(field, 0) for field in PLAYER_KPI_FIELDS}
                 for _, stat in sorted(player_stats.items())
@@ -110,6 +110,12 @@ class BuildMatchRating:
                 abs(snapshots[-1][field] - raw_kpi[field]) >= 1e-6
                 for field in ('DAP','DTP','SHOT','SSR','GOAL')):
             raise BackendError('Final five-minute rating input differs from RAW KPI',
+                               status_code=409, code='rating_interval_kpi_mismatch')
+        minute_snapshots = request_body['teamKpi1min']
+        if len(minute_snapshots) != 92 or any(
+                abs(minute_snapshots[-1][field] - raw_kpi[field]) >= 1e-6
+                for field in ('DAP','DTP','SHOT','SSR','GOAL')):
+            raise BackendError('Final one-minute rating input differs from RAW KPI',
                                status_code=409, code='rating_interval_kpi_mismatch')
         input_fingerprint = sha256(json.dumps(
             {'policy': 'raw-team-player-kpis-confirmed-dtp-v4', 'request': request_body},
@@ -163,10 +169,20 @@ class BuildMatchRating:
         team_rating = body.get("teamRating")
         if not isinstance(team_rating, dict):
             raise BackendError("JPD-RATING teamRating is missing", status_code=502, code="rating_response_invalid")
+        # jpd-rating returns the one-minute series at the top level (outside
+        # teamRating); it is stored next to jmxSeries.
+        minute_series = body.get("jmxSeries1min")
+        if not isinstance(minute_series, list) or len(minute_series) != 92:
+            raise BackendError("JPD-RATING jmxSeries1min must have 92 values",
+                               status_code=502, code="rating_response_invalid")
         try:
-            return TeamRatingSnapshot.model_validate(team_rating)
+            snapshot = TeamRatingSnapshot.model_validate({**team_rating, "jmxSeries1min": minute_series})
         except Exception as exc:
             raise BackendError("JPD-RATING teamRating is invalid", status_code=502, code="rating_response_invalid") from exc
+        if abs(snapshot.jmxSeries1min[-1] - snapshot.jmx) >= 1e-6:
+            raise BackendError("JPD-RATING jmxSeries1min does not end at jmx",
+                               status_code=502, code="rating_response_invalid")
+        return snapshot
 
     @staticmethod
     def _request_rating(body: dict[str, Any]) -> dict[str, Any]:

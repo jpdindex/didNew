@@ -505,20 +505,46 @@ def calculate_team_kpi_5min(
     records: list[KpiRecord],
     half_end_seconds: dict[str, int] | None = None,
 ) -> list[dict[str, int]]:
-    """Return 20 cumulative five-minute team snapshots for the rating API."""
+    """Return 20 cumulative five-minute team snapshots for the rating API.
+
+    Per half: 0-5 ... 40-45 (9) + 45-Plus (everything left in the half)."""
+    return _calculate_team_kpi_intervals(records, half_end_seconds, interval_seconds=300, per_half=10)
+
+
+def calculate_team_kpi_1min(
+    records: list[KpiRecord],
+    half_end_seconds: dict[str, int] | None = None,
+) -> list[dict[str, int]]:
+    """Return 92 cumulative one-minute team snapshots for the rating API.
+
+    Order: JMX_H1_0_1 ... JMX_H1_44_45, JMX_H1_45_PLUS,
+           JMX_H2_45_46 ... JMX_H2_89_90, JMX_H2_90_PLUS.
+    Same rules as the five-minute snapshots; only the interval size differs."""
+    return _calculate_team_kpi_intervals(records, half_end_seconds, interval_seconds=60, per_half=46)
+
+
+def _calculate_team_kpi_intervals(
+    records: list[KpiRecord],
+    half_end_seconds: dict[str, int] | None,
+    *,
+    interval_seconds: int,
+    per_half: int,
+) -> list[dict[str, int]]:
+    """Cumulative snapshots; the last interval of each half takes all added time."""
     snapshots: list[dict[str, int]] = []
     # A persisted legacy DTP path label is visible on its first pass. It must
     # not count in a rating interval before the final shot result is recorded.
     calculation = calculate_kpis(records, close_trailing_bap=False)
     results = confirmed_dtp_results(records, calculation)
-    for half, offset in (("H1", 0), ("H2", 10)):
+    for half in ("H1", "H2"):
         completed_halves = [record for record in records if record.half in ({"H1"} if half == "H1" else {"H1", "H2"})]
-        for interval in range(1, 11):
-            cutoff = interval * 300
-            if interval == 10 and half_end_seconds:
+        for interval in range(1, per_half + 1):
+            last = interval == per_half
+            cutoff = interval * interval_seconds
+            if last and half_end_seconds:
                 cutoff = max(cutoff, half_end_seconds.get(half, cutoff))
             scoped = [record for record in completed_halves
-                      if record.half != half or interval == 10 or record.seconds < cutoff]
+                      if record.half != half or last or record.seconds < cutoff]
             # Use the finalized path decisions shared by the delivery bins.
             # Reclassifying an unfinished prefix can count a different DAP
             # path from the same finalized RAW in multiSheet_ALL.
@@ -527,7 +553,7 @@ def calculate_team_kpi_5min(
             goals = sum(calculation.flags[r.id].is_goal for r in scoped)
             own = sum(calculation.flags[r.id].is_goal and r.player_id == 'OWN' for r in scoped)
             dtp = sum(result.half < half or (result.half == half and
-                             (interval == 10 or result.seconds < cutoff)) for result in results.values())
+                             (last or result.seconds < cutoff)) for result in results.values())
             snapshots.append({'DAP': dap, 'DTP': dtp, 'SHOT': shots,
                               'SSR': _ratio(goals-own, shots), 'GOAL': goals})
     return snapshots

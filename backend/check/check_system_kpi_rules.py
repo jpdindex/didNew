@@ -1,4 +1,4 @@
-from backend.system.system_kpi_rules import KpiRecord, calculate_kpis, calculate_team_kpi_5min, compute_attack_paths, compute_bap
+from backend.system.system_kpi_rules import KpiRecord, calculate_kpis, calculate_team_kpi_1min, calculate_team_kpi_5min, compute_attack_paths, compute_bap
 from backend.build.build_match_kpis import _is_legacy_baseline_drift, _team_differences
 from backend.system.system_schema import RecordingKpi
 
@@ -60,6 +60,26 @@ def test_last_five_minute_snapshot_includes_the_recording_half_end() -> None:
     snapshots = calculate_team_kpi_5min(records, {"H1": 3000, "H2": 3186})
 
     assert snapshots[-1]["GOAL"] == 2
+
+
+def test_one_minute_snapshots_use_46_cumulative_intervals_per_half() -> None:
+    records = [
+        KpiRecord("g1", "H1", 59, 1, "S", "GOAL", 4, "p1", is_shot=True),    # H1_0_1
+        KpiRecord("g2", "H1", 60, 2, "S", "GOAL", 4, "p1", is_shot=True),    # H1_1_2
+        KpiRecord("g3", "H1", 2750, 3, "S", "GOAL", 4, "p1", is_shot=True),  # H1_45_PLUS
+        KpiRecord("g4", "H2", 30, 1, "S", "GOAL", 4, "p1", is_shot=True),    # H2_45_46
+        KpiRecord("g5", "H2", 2900, 2, "S", "GOAL", 4, "p1", is_shot=True),  # H2_90_PLUS
+    ]
+
+    snapshots = calculate_team_kpi_1min(records)
+    goals = [snapshot["GOAL"] for snapshot in snapshots]
+
+    assert len(snapshots) == 92
+    assert goals[0] == 1 and goals[1] == 2
+    assert goals[44] == 2 and goals[45] == 3        # H1_44_45, H1_45_PLUS
+    assert goals[46] == 4 and goals[90] == 4        # H2_45_46, H2_89_90
+    assert goals[91] == 5                           # H2_90_PLUS = full match
+    assert snapshots[-1] == calculate_team_kpi_5min(records)[-1]
 
 
 def test_bap_uses_legacy_server_batch_action_normalization() -> None:

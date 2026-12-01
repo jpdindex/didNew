@@ -383,8 +383,9 @@ def rating_display(values):
     for field in ('apx','tpx','fpx','jmx','score','scoreRel','scoreAbs'):
         if result.get(field) is not None:
             result[field]=format(truncate_rating(result[field]),'.1f')
-    if isinstance(result.get('jmxSeries'),list):
-        result['jmxSeries']=[format(truncate_rating(value),'.1f') for value in result['jmxSeries']]
+    for series in ('jmxSeries','jmxSeries1min'):
+        if isinstance(result.get(series),list):
+            result[series]=[format(truncate_rating(value),'.1f') for value in result[series]]
     return result
 
 

@@ -3275,7 +3275,7 @@ def test_rating_cache_requires_exact_current_input_fingerprint(monkeypatch):
     def request(body):
         requests.append(deepcopy(body))
         return {'teamRating':{'jmx':50,'jmxSeries':[50]*20,'apx':.25,'apxGrade':'F',
-                'tpx':0,'tpxGrade':'F','fpx':20,'fpxGrade':'F'},'playerRatings':[]}
+                'tpx':0,'tpxGrade':'F','fpx':20,'fpxGrade':'F'},'playerRatings':[],'jmxSeries1min':[50]*92}
     def save(*args,**kwargs):
         source.recording.ratingInputFingerprint=kwargs['input_fingerprint']
         source.recording.teamRating=kwargs['team_rating']
@@ -4371,7 +4371,7 @@ def test_rating_and_delivery_share_imported_raw_team_and_player_inputs(imported_
     def request(body):
         requests.append(deepcopy(body))
         return {'teamRating':{'jmx':50,'jmxSeries':[50]*20,'apx':.5,'apxGrade':'F',
-                'tpx':100/12,'tpxGrade':'F','fpx':20,'fpxGrade':'F'},'playerRatings':[]}
+                'tpx':100/12,'tpxGrade':'F','fpx':20,'fpxGrade':'F'},'playerRatings':[],'jmxSeries1min':[50]*92}
     monkeypatch.setattr(BuildMatchRating,'_request_rating',staticmethod(request))
     data = SimpleNamespace(read_match_kpi_source=lambda *a:source, list_player_stats=lambda *a:stats,
         save_recording_rating=lambda *a,**kw:(saves.append(kw) or 0))

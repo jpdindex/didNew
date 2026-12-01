@@ -97,6 +97,8 @@ class RecordingKpi(SchemaModel):
 class TeamRatingSnapshot(SchemaModel):
     jmx: float
     jmxSeries: list[float]
+    # 1분 JMX 92개 (JMX_H1_0_1 ... JMX_H2_90_PLUS). 이전에 저장된 평점엔 없다.
+    jmxSeries1min: list[float] | None = None
     apx: float
     apxGrade: str
     tpx: float
