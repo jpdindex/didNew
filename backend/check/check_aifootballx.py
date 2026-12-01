@@ -3132,8 +3132,9 @@ def test_ssr_excludes_own_in_team_cumulative_and_rating_inputs_without_changing_
     assert sum(values['GOAL'])==2 and sum(values['SHOT'])==2
     assert values['SSR'][10:13]==[1, 1, .5]
     rating = calculate_team_kpi_5min(records, {'H1': 2700, 'H2': 3000})
-    assert rating[11]['GOAL']==2 and rating[11]['SSR']==1
-    assert rating[-1]['GOAL']==2 and rating[-1]['SSR']==.5
+    # Rating intervals feed JMX only, which excludes OWN goals like the Excel multiSheet.
+    assert rating[11]['GOAL']==1 and rating[11]['SSR']==1
+    assert rating[-1]['GOAL']==1 and rating[-1]['SSR']==.5
     zero = calculate_kpis([records[1]])
     assert zero.team_kpi['GOAL']==1 and zero.team_kpi['SHOT']==0 and zero.team_kpi['SSR']==0
 
@@ -3263,7 +3264,8 @@ def test_rating_request_preserves_legacy_flags_and_own_goal_team_inputs(monkeypa
     captured = {}
     def intervals(records, ends):
         captured['records'] = records
-        return [calculate_kpis(records).team_kpi] * 20
+        team = calculate_kpis(records).team_kpi
+        return [{**team, 'GOAL': team['GOAL'] - team['OG']}] * 20
     def request(body):
         captured['body'] = body
         raise RuntimeError('offline request captured')
@@ -3273,6 +3275,8 @@ def test_rating_request_preserves_legacy_flags_and_own_goal_team_inputs(monkeypa
     with pytest.raises(RuntimeError, match='offline request captured'):
         BuildMatchRating(data).build('match', 'H', force=True)
     assert captured['records'][0].legacy_flags == flags
+    # Team KPI keeps the OWN goal; JMX interval inputs exclude it.
+    assert captured['body']['teamKpi1min'][-1]['GOAL'] == 1
     assert captured['body']['teamKpi'] == kpi
     # Approved import OG=0 needs no KPI POST or source rewrite. Its request
     # must still carry RAW OG and the same OWN-exclusive success ratio.

@@ -106,16 +106,19 @@ class BuildMatchRating:
             ],
         }
         self._remove_null_match_fields(request_body)
+        # Interval GOAL excludes OWN goals (JMX basis); team KPI GOAL includes them.
+        final_interval = {**{f: raw_kpi[f] for f in ('DAP','DTP','SHOT','SSR')},
+                          'GOAL': raw_kpi['GOAL'] - raw_kpi['OG']}
         snapshots = request_body['teamKpi5min']
         if len(snapshots) != 20 or any(
-                abs(snapshots[-1][field] - raw_kpi[field]) >= 1e-6
-                for field in ('DAP','DTP','SHOT','SSR','GOAL')):
+                abs(snapshots[-1][field] - final_interval[field]) >= 1e-6
+                for field in final_interval):
             raise BackendError('Final five-minute rating input differs from RAW KPI',
                                status_code=409, code='rating_interval_kpi_mismatch')
         minute_snapshots = request_body['teamKpi1min']
         if len(minute_snapshots) != 92 or any(
-                abs(minute_snapshots[-1][field] - raw_kpi[field]) >= 1e-6
-                for field in ('DAP','DTP','SHOT','SSR','GOAL')):
+                abs(minute_snapshots[-1][field] - final_interval[field]) >= 1e-6
+                for field in final_interval):
             raise BackendError('Final one-minute rating input differs from RAW KPI',
                                status_code=409, code='rating_interval_kpi_mismatch')
         input_fingerprint = sha256(json.dumps(

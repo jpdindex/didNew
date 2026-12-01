@@ -562,8 +562,10 @@ def _calculate_team_kpi_intervals(
             own = sum(calculation.flags[r.id].is_goal and r.player_id == 'OWN' for r in scoped)
             dtp = sum(result.half < half or (result.half == half and
                              (last or result.seconds < cutoff)) for result in results.values())
+            # Rating intervals feed JMX only, which excludes OWN goals like the
+            # Excel multiSheet (team KPI GOAL/FPX still include them).
             snapshots.append({'DAP': dap, 'DTP': dtp, 'SHOT': shots,
-                              'SSR': _ratio(goals-own, shots), 'GOAL': goals})
+                              'SSR': _ratio(goals-own, shots), 'GOAL': goals - own})
     return snapshots
 
 
