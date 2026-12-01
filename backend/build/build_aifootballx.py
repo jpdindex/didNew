@@ -281,7 +281,7 @@ def field_rule(collection: str, field: str, label: str = '') -> tuple[str, str, 
                 return 'candidate', 'recordings.teamRating.jmxSeries[0..19]', 'H1 10개→H2 10개; 누적 평점 직접 사용, 재계산 금지'
             if field.startswith('SSR-'):
                 return 'derived', '(누적 GOAL − RAW의 누적 OWN 득점 수) / 누적 SHOT', 'SSR만 OWN 제외; GOAL·FPX는 OWN 포함. 후반에도 전반 누적 유지; 분모 0은 0'
-            return 'derived', 'records → KPI flags/구간 집계', '5:00은 5–10 구간; GOAL은 자책골 포함. DTP는 마지막 슛 결과 시점에 배치'
+            return 'derived', 'records → KPI flags/구간 집계', '5:00은 5–10 구간; GOAL은 자책골 포함. DTP는 결과 확정 후 마지막 슛 시점에 배치'
         if re.fullmatch(r'GOAL\d+', field):
             return 'derived', '골 records.half/halfSeconds/seq → H1_초 또는 H2_초; 자책골은 H1_OG_초 또는 H2_OG_초', '시간순으로 자책골도 보존; 미지정은 문자열 \\N; 10골 초과 목적지 처리 확인 필요'
     if collection.startswith('bmas_') and field in {'gr_area_code', 'gr_half', 'gr_pos_x', 'gr_pos_y', 'gr_seconds', 'Type'}:

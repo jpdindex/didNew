@@ -3200,7 +3200,7 @@ def test_imported_reviewed_path_delta_does_not_require_a_kpi_post_but_still_chec
     assert not build(evidence, mid)['validation_passed']
 
 
-def test_dtp_uses_final_shot_result_even_when_later_touch_is_in_same_path():
+def test_confirmed_dtp_is_placed_at_its_final_shot_like_excel():
     def record(ident, seconds, act, result, flags):
         return KpiRecord(ident, 'H1', seconds, 0, act, result, 2,
                          legacy_path_id='path', legacy_path_type='DTP', legacy_path_ttp=True,
@@ -3210,7 +3210,8 @@ def test_dtp_uses_final_shot_result_even_when_later_touch_is_in_same_path():
                record('result', 300, '', 'X', {}),
                record('unrelated-later-touch', 601, 'P', 'X', {})]
     bins = delivery.intervals(records, calculate_kpis(records))
-    assert bins['DTP'][1] == 1 and bins['DTP'][2] == 0
+    # Shot 04:59, result 05:00: Excel multiSheet places the DTP at the shot.
+    assert bins['DTP'][0] == 1 and bins['DTP'][1] == 0 and bins['DTP'][2] == 0
     with pytest.raises(ValueError, match='result is missing'):
         delivery.intervals(records[:2], calculate_kpis(records[:2]))
 
@@ -3342,7 +3343,7 @@ def test_rating_rejects_inconsistent_final_interval_before_request(monkeypatch):
     assert rejected.value.code=='rating_interval_kpi_mismatch'
 
 
-def test_legacy_dtp_is_not_counted_until_its_shot_result_and_uses_half_open_buckets():
+def test_legacy_dtp_needs_its_shot_result_and_is_placed_at_the_shot():
     def record(ident, seconds, act, result, flags):
         return KpiRecord(ident, 'H1', seconds, 0, act, result, 2,
                          legacy_path_id='path', legacy_path_type='DTP', legacy_path_ttp=True,
@@ -3352,8 +3353,8 @@ def test_legacy_dtp_is_not_counted_until_its_shot_result_and_uses_half_open_buck
                record('result', 300, '', 'X', {})]
     snapshots = calculate_team_kpi_5min(records)
     bins = delivery.intervals(records, calculate_kpis(records))
-    assert snapshots[0]['DTP'] == bins['DTP'][0] == 0
-    assert snapshots[1]['DTP'] == bins['DTP'][1] == 1
+    assert snapshots[0]['DTP'] == bins['DTP'][0] == 1
+    assert snapshots[1]['DTP'] == 1 and bins['DTP'][1] == 0
     assert snapshots[-1]['DTP'] == 1
     with pytest.raises(ValueError, match='result is missing'):
         calculate_team_kpi_5min(records[:2])

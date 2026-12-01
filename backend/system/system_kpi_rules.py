@@ -476,7 +476,12 @@ def _calculate_legacy_kpis(records: list[KpiRecord]) -> KpiCalculation:
 
 
 def confirmed_dtp_results(records: list[KpiRecord], calculation: KpiCalculation) -> dict[str, KpiRecord]:
-    """Locate the final shot result shared by delivery buckets and rating inputs."""
+    """Locate each confirmed DTP's final shot, shared by delivery buckets and rating inputs.
+
+    A DTP counts only once its shot result is recorded, but it is placed at the
+    shot's time like the Excel multiSheet (26-27: multiSheet_DTP 240/240 match
+    at shot time vs 235/240 at result time; a result logged at 10:00 for a shot
+    at 09:59 moved the DTP into the next minute)."""
     groups: defaultdict[str, list[KpiRecord]] = defaultdict(list)
     for record in sorted(records, key=lambda r: (r.half, r.seconds, r.created_at, r.seq, r.id)):
         if record.half in ('H1', 'H2'):
@@ -497,7 +502,7 @@ def confirmed_dtp_results(records: list[KpiRecord], calculation: KpiCalculation)
             terminal = following
         if terminal.res in ('', 'O'):
             raise ValueError('DTP final shot result is missing; sequence is not confirmed')
-        results[path.id] = terminal
+        results[path.id] = shot
     return results
 
 
@@ -541,7 +546,8 @@ def _calculate_team_kpi_intervals(
     """Cumulative snapshots; the last interval of each half takes all added time."""
     snapshots: list[dict[str, int]] = []
     # A persisted legacy DTP path label is visible on its first pass. It must
-    # not count in a rating interval before the final shot result is recorded.
+    # not count in a rating interval before the final shot result is recorded;
+    # once confirmed it is placed at the final shot's time.
     calculation = calculate_kpis(records, close_trailing_bap=False)
     results = confirmed_dtp_results(records, calculation)
     for half in ("H1", "H2"):

@@ -581,7 +581,7 @@ def build_preview(evidence: dict[str, Any], match_id: str, *, covers: Any, match
                                                 'mMST/pMST/cAVG/rAVG/sAVG/rank (aggregate stage)']}
     report['limitations'] = [
         'No same-match SQL/AIfootballX value-equivalence claim; checks use DID source and observed target types.',
-        'DTP paths are assigned once at their final shot result; SSR is cumulative and excludes OWN; GOAL/FPX include OWN.',
+        'DTP paths count once their shot result is recorded and are placed at the final shot; SSR is cumulative and excludes OWN; GOAL/FPX include OWN.',
         'New candidate IDs are stable, but deletion reconciliation and a write manifest belong to the transmission stage.',
         'Some target fields have no confirmed definition; these are omitted, not zero-filled.',
         'Destination-only fields are preserved; generated fields and nested calculation maps are replaced from the reviewed payload.',
