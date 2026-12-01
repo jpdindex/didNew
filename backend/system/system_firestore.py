@@ -361,7 +361,8 @@ class JpdDidData:
         round_to: int | None = None,
         team_id: str | None = None,
         gm_id: str | None = None,
-        limit: int = 2000,
+        # Filters below run after this read; 2026-12 total was 2,031 matches.
+        limit: int = 2500,
     ) -> list[tuple[str, MatchDoc]]:
         if gm_id:
             matches = [(gm_id, self.get_match(gm_id))]
