@@ -219,3 +219,13 @@ def test_legacy_aggregate_only_path_counts_for_team_but_not_players() -> None:
     assert result.team_kpi["DTS"] == 1
     assert result.player_kpis["p1"]["TTP"] == 0
     assert result.player_kpis["p1"]["DTP"] == 0
+
+
+def test_jmx_series_are_uncapped_and_only_the_final_jmx_is_capped() -> None:
+    from backend.system.system_kpi_rules import jmx_series_ends_at
+    # 25-26 1R home: Excel multiSheet last interval 108.658, final jmx 99.9.
+    assert jmx_series_ends_at([90.0, 108.658], 99.9)
+    assert jmx_series_ends_at([70.0, 81.988], 81.988)
+    assert not jmx_series_ends_at([70.0, 81.988], 80.0)
+    assert not jmx_series_ends_at([90.0, 98.0], 99.9)
+    assert not jmx_series_ends_at([], 50.0)

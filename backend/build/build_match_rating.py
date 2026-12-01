@@ -12,6 +12,7 @@ from backend.system.system_kpi_rules import (
     calculate_kpis,
     calculate_team_kpi_1min,
     calculate_team_kpi_5min,
+    jmx_series_ends_at,
     reviewed_records,
     imported_raw_is_authoritative,
     raw_player_kpis,
@@ -118,7 +119,8 @@ class BuildMatchRating:
             raise BackendError('Final one-minute rating input differs from RAW KPI',
                                status_code=409, code='rating_interval_kpi_mismatch')
         input_fingerprint = sha256(json.dumps(
-            {'policy': 'raw-team-player-kpis-confirmed-dtp-v4', 'request': request_body},
+            # v5: jpd-rating JMX series became uncapped (Excel-equal); re-rate stored series.
+            {'policy': 'raw-team-player-kpis-confirmed-dtp-v5', 'request': request_body},
             sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
         if (not force and source.recording.ratingBasedOn == source.recording.kpiVersion
                 and source.recording.teamRating is not None
@@ -179,8 +181,9 @@ class BuildMatchRating:
             snapshot = TeamRatingSnapshot.model_validate({**team_rating, "jmxSeries1min": minute_series})
         except Exception as exc:
             raise BackendError("JPD-RATING teamRating is invalid", status_code=502, code="rating_response_invalid") from exc
-        if abs(snapshot.jmxSeries1min[-1] - snapshot.jmx) >= 1e-6:
-            raise BackendError("JPD-RATING jmxSeries1min does not end at jmx",
+        if not (jmx_series_ends_at(snapshot.jmxSeries, snapshot.jmx)
+                and jmx_series_ends_at(snapshot.jmxSeries1min, snapshot.jmx)):
+            raise BackendError("JPD-RATING JMX series do not end at jmx",
                                status_code=502, code="rating_response_invalid")
         return snapshot
 

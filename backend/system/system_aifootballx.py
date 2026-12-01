@@ -18,6 +18,7 @@ from backend.system.system_kpi_rules import (
     KpiRecord,
     calculate_kpis,
     confirmed_dtp_results,
+    jmx_series_ends_at,
     reviewed_records,
     approved_path_difference,
     imported_raw_is_authoritative,
@@ -395,6 +396,12 @@ def bucket(half: str, seconds: int) -> int:
     return (0 if half == 'H1' else 10) + min(seconds // 300, 9)
 
 
+MINUTE_JMX_COLLECTION = 'multiSheet_1m_JMX'
+# FootballX build_postmatch.JMX_1M_COLUMNS: H2 minutes continue from 45.
+MINUTE_JMX_FIELDS = (*[f'JMX_H1_{m}_{m + 1}' for m in range(45)], 'JMX_H1_45_PLUS',
+                     *[f'JMX_H2_{m}_{m + 1}' for m in range(45, 90)], 'JMX_H2_90_PLUS')
+
+
 def interval_name(index: int) -> str:
     slot = index % 10
     return f"H{index // 10 + 1}-" + (f'{slot * 5}-{(slot + 1) * 5}' if slot < 9 else '45-Plus')
@@ -748,8 +755,12 @@ def build_preview(evidence: dict[str, Any], match_id: str, *, covers: Any, match
             series = rating.get('jmxSeries') or []
             if len(series) != 20:
                 raise ValueError('Expected 20 stored JMX intervals')
-            check(prefix + 'JMX-final', abs(series[-1] - rating['jmx']) < 1e-6)
+            check(prefix + 'JMX-final', jmx_series_ends_at(series, rating['jmx']))
             bins['JMX'] = series
+            minute_series = rating.get('jmxSeries1min') or []
+            if len(minute_series) != len(MINUTE_JMX_FIELDS):
+                raise ValueError('Expected 92 stored one-minute JMX intervals; rerun the match rating')
+            check(prefix + 'JMX-1min-final', jmx_series_ends_at(minute_series, rating['jmx']))
             # Only the standalone GOAL sheet excludes OWN; ALL and team totals retain it.
             sheet_goals = list(bins['GOAL'])
             for record in records:
@@ -766,6 +777,8 @@ def build_preview(evidence: dict[str, Any], match_id: str, *, covers: Any, match
                                     if metric == 'GOAL' else fields)
                     emit('multiSheet_' + metric, {**{k: v for k, v in wide.items() if '-H' not in k}, **sheet_fields})
             emit('multiSheet_ALL', wide)
+            emit(MINUTE_JMX_COLLECTION, {**{k: v for k, v in wide.items() if '-H' not in k},
+                                         **dict(zip(MINUTE_JMX_FIELDS, minute_series))})
             shotscore = min(kpi['SHOT'] / SCORE_BASELINES['SHOT'] * 100, 99.9)
             goalscore = min(kpi['GOAL'] / SCORE_BASELINES['GOAL'] * 100, 99.9)
             ssrscore = float(Decimal(str(kpi['SSR'])) / Decimal(str(SCORE_BASELINES['SSR'])) * 100)
@@ -1962,13 +1975,15 @@ def validate_aggregate_links(generated, items, codes, slots, *, round_only=False
 
 MATCH_TARGETS = ('TACTIC', 'multiSheet_ALL', 'multiSheet_BAP', 'multiSheet_DAP', 'multiSheet_DTP',
                  'multiSheet_GOAL', 'multiSheet_JMX', 'multiSheet_SHOT', 'multiSheet_GOAL-시간',
-                 'playerGoal', 'vibePlayer')
+                 MINUTE_JMX_COLLECTION, 'playerGoal', 'vibePlayer')
 
 IDENTITY_COLLECTIONS = frozenset(('Player', 'playerDB', 'Manager', 'code'))
 MASTER_COLLECTIONS = IDENTITY_COLLECTIONS | frozenset(AGGREGATES)
 MATCH_COLLECTIONS = frozenset(('dMST', *MATCH_TARGETS))
+# Unplayed round defaults have no one-minute sheet; FootballX treats it as optional.
 DEFAULT_COLLECTIONS = frozenset(('dMST', 'pMST', 'mMST', 'cAVG', 'rAVG', 'rank',
-                                 *(col for col in MATCH_TARGETS if col.startswith('multiSheet_'))))
+                                 *(col for col in MATCH_TARGETS
+                                   if col.startswith('multiSheet_') and col != MINUTE_JMX_COLLECTION)))
 
 
 def delivery_mode(scope):
@@ -3383,6 +3398,8 @@ def delivery_payload(collection, generated, old=None):
         fields = ('APX', 'TPX', 'FPX', 'FPX(AiFPX)', 'JMX', 'JMX2', 'gi_score2', 'Power3X(AVG)')
     elif collection in ('multiSheet_JMX', 'multiSheet_ALL'):
         fields = tuple(k for k in data if k.startswith('JMX-H'))
+    elif collection == MINUTE_JMX_COLLECTION:
+        fields = tuple(k for k in data if k.startswith('JMX_H'))
     elif collection == 'pMST':
         fields = ('gi_score',)
     else:
@@ -3442,6 +3459,8 @@ def generated_calculation_field(collection, field):
         return True
     if collection in ('cAVG', 'rAVG', 'rank') and field == 'didAggregationScope':
         return True
+    if collection == MINUTE_JMX_COLLECTION:
+        return bool(re.fullmatch(r'JMX_H[12]_.+', field))
     if collection.startswith('multiSheet_'):
         return bool(re.fullmatch(r'(?:BAP|DAP|DTP|SHOT|GOAL|SSR|JMX)-H[1-4]-.+', field))
     if collection == 'rank':
@@ -4075,7 +4094,7 @@ def merge_guards(previous, current):
 ALLOWED_COLLECTIONS = {'code', 'Manager', 'Player', 'playerDB', 'playerMST', 'vibePlayer', 'dMST', 'TACTIC',
     'playerGoal', 'mMST', 'pMST', 'cAVG', 'rAVG', 'sAVG', 'rank', 'bmas_DTA', 'bmas_DTB', 'bmas_DTM', 'bmas_DTS',
     'multiSheet_ALL', 'multiSheet_BAP', 'multiSheet_DAP', 'multiSheet_DTP', 'multiSheet_GOAL',
-    'multiSheet_JMX', 'multiSheet_SHOT', 'multiSheet_GOAL-시간', 'goalx'}
+    'multiSheet_JMX', 'multiSheet_SHOT', 'multiSheet_GOAL-시간', MINUTE_JMX_COLLECTION, 'goalx'}
 ALLOWED_COLLECTIONS -= EXCLUDED_COLLECTIONS
 MASTER_FIELDS = {
     'Manager': {'PlSeason', 'Round', 'T_Code', 'IDX_CODE', 'T_Name', 'm_id', 'Manager_EN', 'Manager_KR',

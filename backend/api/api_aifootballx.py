@@ -80,7 +80,7 @@ def send_default(user: Operator,
 
 
 @router.post('/send/matches', tags=['aifootballx-delivery'], status_code=202, summary='경기 상세 비동기 전송',
-             description='dMST, TACTIC, vibePlayer, playerGoal, multiSheet_BAP, multiSheet_DAP, multiSheet_DTP, multiSheet_SHOT, multiSheet_GOAL, multiSheet_GOAL-시간, multiSheet_JMX, multiSheet_ALL')
+             description='dMST, TACTIC, vibePlayer, playerGoal, multiSheet_BAP, multiSheet_DAP, multiSheet_DTP, multiSheet_SHOT, multiSheet_GOAL, multiSheet_GOAL-시간, multiSheet_JMX, multiSheet_1m_JMX, multiSheet_ALL')
 def send(user: Operator, season: str = Form(..., description='대상 시즌. 예: 2026-2027 또는 20262027'),
          round_from: int | None = Form(None, ge=1, le=38), round_to: int | None = Form(None, ge=1, le=38),
          gm_id: str | None = Form(None, max_length=100, description='한 경기만 전송할 때 GM_ID 입력. 비우면 지정 시즌·라운드 범위의 확정 경기를 처리합니다. 기존 업로드와 경기 번호를 사전 대조합니다.'),
@@ -175,7 +175,7 @@ def send_aggregates(user: Operator, season: str = Form(..., description='대상 
 @router.post('/send/all', tags=['aifootballx-delivery'], status_code=202, summary='경기·집계 ALL 비동기 전송',
              description='선택한 경기 상세(matches)와 관련 집계(aggregates)만 하나의 비동기 작업으로 검증·전송합니다. '
                          '경기 상세: dMST, TACTIC, vibePlayer, playerGoal, multiSheet_BAP, multiSheet_DAP, multiSheet_DTP, '
-                         'multiSheet_SHOT, multiSheet_GOAL, multiSheet_GOAL-시간, multiSheet_JMX, multiSheet_ALL. '
+                         'multiSheet_SHOT, multiSheet_GOAL, multiSheet_GOAL-시간, multiSheet_JMX, multiSheet_1m_JMX, multiSheet_ALL. '
                          '집계: pMST, mMST, cAVG, rAVG, rank, sAVG 및 집계에 필요한 누락 시즌 코드. '
                          '선수·감독 마스터(masters), GoalX, 다음 라운드 기본값(default)은 포함하지 않으며 각각 별도 전송합니다. '
                          '시즌은 필수이고 라운드 범위 또는 gm_id로 대상을 좁힐 수 있습니다. '

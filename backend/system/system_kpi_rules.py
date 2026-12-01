@@ -501,6 +501,14 @@ def confirmed_dtp_results(records: list[KpiRecord], calculation: KpiCalculation)
     return results
 
 
+TEAM_JMX_CAP = 99.9
+
+
+def jmx_series_ends_at(series: list[float], jmx: float) -> bool:
+    """JMX series are uncapped like the Excel multiSheet; only the final jmx is capped."""
+    return bool(series) and abs(min(series[-1], TEAM_JMX_CAP) - jmx) < 1e-6
+
+
 def calculate_team_kpi_5min(
     records: list[KpiRecord],
     half_end_seconds: dict[str, int] | None = None,

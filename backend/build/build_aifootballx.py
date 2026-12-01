@@ -54,6 +54,7 @@ from backend.build.build_legacy_import import _tuple_values
 from backend.build.build_match_rating import BuildMatchRating
 from backend.system.system_firestore import get_firestore_client, JpdDidData, BackendError
 from backend.system.system_schema import PlayerKpi, RecordingKpi, TeamRatingSnapshot
+from backend.system.system_kpi_rules import jmx_series_ends_at
 from hashlib import sha256
 
 
@@ -428,7 +429,7 @@ def validate(evidence: dict[str, Any]) -> dict[str, Any]:
             'status': recording.get('status'), 'record_count': len(records), 'kpi_differences': differences,
             'rating_current': bool(rating) and recording.get('ratingBasedOn') == recording.get('kpiVersion'),
             'jmx_series_length': len(rating.get('jmxSeries') or []),
-            'jmx_last_matches_final': bool(rating.get('jmxSeries')) and abs(rating['jmxSeries'][-1] - rating['jmx']) < .000001,
+            'jmx_last_matches_final': jmx_series_ends_at(rating.get('jmxSeries') or [], rating['jmx']),
             'target_same_match_present_in_sample': item['match_id'] in ai_ids})
         type_errors, projection_errors = [], []
         target_schema = evidence['projects']['aifootballx']['TACTIC']['fields']
@@ -966,7 +967,7 @@ def validate_rating(body, response):
         check('response-link-'+field,response.get(field)==body[field],expected=body[field],actual=response.get(field))
     check('twenty-JMX-intervals',len(team.jmxSeries)==20)
     check('finite-JMX-intervals',all(math.isfinite(v) for v in team.jmxSeries))
-    check('terminal-JMX',len(team.jmxSeries)==20 and abs(team.jmxSeries[-1]-team.jmx)<1e-6)
+    check('terminal-JMX',len(team.jmxSeries)==20 and jmx_series_ends_at(team.jmxSeries,team.jmx))
     for metric in ('apx','tpx','fpx'):
         number=getattr(team,metric)
         check('team-'+metric+'-finite',math.isfinite(number) and 0<=number<=99.9)

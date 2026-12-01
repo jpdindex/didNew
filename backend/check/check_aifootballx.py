@@ -1388,7 +1388,7 @@ def preview_fixture():
         kpi = calculate_kpis(source_records(item)).team_kpi
         fpx = (min(kpi['SHOT'] / 15 * 100, 99.9) + min(kpi['GOAL'] / 3 * 100, 99.9)) / 2
         item['recording'].update(kpi=kpi, teamRating={'apx': kpi['DAP'] / 4, 'tpx': kpi['DTP'] / 12 * 100,
-                                                     'fpx': fpx, 'jmx': 50, 'jmxSeries': [50] * 20})
+                                                     'fpx': fpx, 'jmx': 50, 'jmxSeries': [50] * 20, 'jmxSeries1min': [50] * 92})
         evidence['source_recordings'].append(item)
         evidence['ai_samples']['code'].append({'data': {'TCODE': team, 'PlSeason': None,
                                                        'IDX_NAME': side + 'X', 'Team Code': no // 100, 'No': no}})
@@ -1973,6 +1973,33 @@ def test_preview_fpx_and_goals_include_own_but_ssr_excludes_it():
     assert timeline['GOAL1']=='H1_OG_300'
     assert all(timeline[f'GOAL{n}']=='\\N' for n in range(2,11))
     assert not any(d['collection']=='playerGoal' and d['data']['team_type']=='HOME' for d in result['documents'])
+
+
+def test_preview_sends_one_minute_jmx_sheet_in_footballx_columns():
+    evidence,mid=preview_fixture()
+    home=next(i for i in evidence['source_recordings'] if i['side']=='H')
+    home['recording']['teamRating']['jmxSeries1min']=[40+i/7 for i in range(91)]+[50]
+    result=build(evidence,mid)
+    assert result['validation_passed'],result['errors']
+    sheets={d['data']['team_type']:d for d in result['documents'] if d['collection']=='multiSheet_1m_JMX'}
+    assert set(sheets)=={'HOME','AWAY'}
+    data=sheets['HOME']['data']
+    fields=[k for k in data if k.startswith('JMX_H')]
+    assert fields==list(delivery.MINUTE_JMX_FIELDS) and len(fields)==92
+    assert fields[0]=='JMX_H1_0_1' and fields[45]=='JMX_H1_45_PLUS'
+    assert fields[46]=='JMX_H2_45_46' and fields[-1]=='JMX_H2_90_PLUS'
+    assert data['JMX_H1_0_1']==40 and data['JMX_H1_1_2']==delivery.rating_two_decimals(40+1/7)
+    assert data['JMX_H2_90_PLUS']==50
+    assert {k:data[k] for k in ('gm_id','team_type')}=={'gm_id':mid,'team_type':'HOME'}
+    assert not any(k.startswith('JMX-H') for k in data)
+
+
+def test_preview_blocks_a_side_without_stored_one_minute_jmx():
+    evidence,mid=preview_fixture()
+    evidence['source_recordings'][0]['recording']['teamRating'].pop('jmxSeries1min')
+    result=build(evidence,mid)
+    assert not result['validation_passed']
+    assert any('one-minute JMX' in error for error in result['errors'])
 
 
 def run_self_tests() -> int:
