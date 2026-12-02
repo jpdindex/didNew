@@ -14,7 +14,7 @@ from pydantic import ValidationError
 from backend.api import api_goalx, api_player_requests
 from backend.system.system_firestore import BackendError, CurrentUser
 from backend.system.system_goalx import (
-    EstimatedShotInput, automatic_goal_x, coordinate_geometry, estimate_shot,
+    EstimatedShotInput, automatic_goal_x, coordinate_geometry, estimate_shot, raw_shot_input,
     EvaluationInput, GoalAnalysis, Grades, POINTS,
     RepresentativeApproval, representative_proposal, finalize_representative, automatic_representative_approval,
 )
@@ -51,6 +51,39 @@ def test_raw_coordinates_reads_the_selected_record_without_shotx():
     service._recording_direction = Mock(return_value={})
     assert service.raw_coordinates("match", "A", "goal") == {**coordinates, "goalX": None, "shotType": None, "playerHeightCm": None, "jumpHeightM": 0, "startHeightM": 0, **coordinate_geometry(coordinates)}
     service._read_goal.assert_called_once_with("match", "A", "goal")
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ({"posX": 110, "posY": -10, "shootPosX": 500, "shootPosY": 350},
+     {"posX": 100, "posY": 0, "shootPosX": 464, "shootPosY": 300}),
+    ({"posX": -10, "posY": 110, "shootPosX": 50, "shootPosY": 50},
+     {"posX": 0, "posY": 100, "shootPosX": 83, "shootPosY": 83}),
+])
+def test_raw_coordinates_are_clamped_for_loading_saving_and_approval(raw, expected):
+    record = {"res": "GOAL", "half": "H1", "act": "S", **raw}
+    original = record.copy()
+    service = GoalAnalysis.__new__(GoalAnalysis)
+    service._read_goal = Mock(return_value=record)
+    service._recording_direction = Mock(return_value={})
+    loaded = service.raw_coordinates("match", "H", "goal")
+    assert {key: loaded[key] for key in expected} == expected
+    assert loaded["height"] is not None
+    saved = raw_shot_input(record, {}, {}, {"timeToGoal": .5})
+    assert {key: saved.model_dump()[key] for key in expected} == expected
+    analysis, _, recording, points = _bulk_approval_source()
+    proposal = representative_proposal(analysis, record, recording, points)
+    assert proposal["coordinates"] == expected
+    result = finalize_representative(analysis, record, recording, points, automatic_representative_approval(proposal))
+    assert result["coordinates"] == expected
+    assert record == original
+
+
+def test_missing_or_invalid_raw_coordinates_remain_missing():
+    service = GoalAnalysis.__new__(GoalAnalysis)
+    service._read_goal = Mock(return_value={"posX": None, "posY": float("nan"), "shootPosX": True})
+    service._recording_direction = Mock(return_value={})
+    loaded = service.raw_coordinates("match", "H", "goal")
+    assert all(loaded[key] is None for key in ("posX", "posY", "shootPosX", "shootPosY"))
 
 
 @pytest.mark.parametrize("changes", [{"timeToGoal": 0}, {"timeToGoal": -1}, {"timeToGoal": float("nan")},

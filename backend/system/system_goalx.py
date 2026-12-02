@@ -174,6 +174,16 @@ class EstimatedShotInput(BaseModel):
 
 
 RAW_COORDINATE_FIELDS = ("posX", "posY", "shootPosX", "shootPosY")
+RAW_COORDINATE_BOUNDS = {"posX": (0, 100), "posY": (0, 100), "shootPosX": (83, 464), "shootPosY": (83, 300)}
+
+
+def bounded_raw_coordinates(record):
+    """Clamp imported RAW coordinates without changing the original match record."""
+    coordinates = {}
+    for key, (low, high) in RAW_COORDINATE_BOUNDS.items():
+        value = number(record.get(key))
+        coordinates[key] = min(high, max(low, value)) if value is not None else None
+    return coordinates
 
 
 def goal_line_y(goal_x, shoot_pos_x):
@@ -236,7 +246,7 @@ def raw_shot_input(record, recording, context, saved=None):
     Returns None when RAW coordinates or the heading height are missing.
     """
     saved = saved or {}
-    coordinates = {key: number(record.get(key)) for key in RAW_COORDINATE_FIELDS}
+    coordinates = bounded_raw_coordinates(record)
     try:
         return EstimatedShotInput.model_validate({
             **coordinates, "goalX": automatic_goal_x(record, recording, coordinates["posX"]),
@@ -299,7 +309,7 @@ def representative_proposal(analysis, record, recording, points):
         if all(number(saved.get(key)) is not None and low <= saved[key] <= high for key, (low, high) in fields.items()):
             samples.append(saved)
     coordinates = ({key: median(sample[key] for sample in samples) for key in fields} if samples
-                   else {key: record.get(key) for key in fields})
+                   else bounded_raw_coordinates(record))
     goal_x = automatic_goal_x(record, recording, coordinates["posX"])
     direction_side = recording.get("fieldSideEx" if record.get("half") in ("H3", "H4") else "fieldSide")
     direction_known = direction_side in ("left", "right") and record.get("half") in ("H1", "H2", "H3", "H4")
@@ -910,7 +920,7 @@ class GoalAnalysis:
     def raw_coordinates(self, gm_id, side, record_id):
         """Read the selected goal directly, independently of list projections/ShotX."""
         record = self._read_goal(gm_id, side, record_id)
-        coordinates = {key: number(record.get(key)) for key in ("posX", "posY", "shootPosX", "shootPosY")}
+        coordinates = bounded_raw_coordinates(record)
         recording = self._recording_direction(gm_id, side, record_id)
         # Null means the browser should infer the nearer goal from its editable shooting position.
         coordinates["goalX"] = automatic_goal_x(record, recording, coordinates["posX"]) if (
@@ -960,7 +970,7 @@ class GoalAnalysis:
             "half": record["half"], "halfSeconds": record["halfSeconds"],
             "clock": match_clock(record["half"], record["halfSeconds"]),
             "playerId": record.get("playerId"),
-            "rawCoordinates": {key: number(record.get(key)) for key in ("posX", "posY", "shootPosX", "shootPosY")},
+            "rawCoordinates": bounded_raw_coordinates(record),
         }
 
     def _goal_records(self, snapshot, match, side):

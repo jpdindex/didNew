@@ -2655,7 +2655,7 @@ class SourceCapture:
         target = evidence['target_existing']
         for col in ('dMST',):
             field, value = ('SEASON', season[2:4] + '/' + season[7:9]) if col == 'sAVG' else ('PlSeason', season)
-            target[col] = self.rows(self.target, col, [(field, '==', value)], bound=5000,
+            target[col] = self.rows(self.target, col, [(field, '==', value)], bound=20000,
                                     guard_target='sourceMode' in scope)
         if 'sourceMode' in scope:
             evidence['fixture_numbers'] = resolve_fixture_numbers(all_matches, target['dMST'], season_id)

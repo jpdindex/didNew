@@ -988,9 +988,9 @@ onBeforeUnmount(() => {
       <div ref="rail" class="card-rail" aria-label="득점 카드" @scroll.passive="syncCardPage">
         <div v-for="(page, index) in pages" :key="index" class="card-page">
           <template v-for="(goal, slot) in page" :key="goal ? keyOf(goal) : 'empty-' + slot">
-            <button v-if="goal" type="button" class="goal-card" :class="{ completed: goal.myGrades, approved: goal.representative?.status === 'approved' }"
+            <button v-if="goal" type="button" class="goal-card" :class="{ completed: goal.evaluationCount > 0, approved: goal.representative?.status === 'approved' }"
               :aria-pressed="selectedKey === keyOf(goal)" @click="selectedKey !== keyOf(goal) && selectGoal(goal)">
-              <span class="card-top"><span class="clock">{{ goal.clock }}</span><span class="state">{{ goal.representative?.status === 'approved' ? '✓ 대표 승인 완료' : goal.myGrades ? '평가 완료' : '평가 전' }}</span></span>
+              <span class="card-top"><span class="clock">{{ goal.clock }}</span><span class="state">{{ goal.representative?.status === 'approved' ? '✓ 대표 승인 완료' : goal.evaluationCount > 0 ? '평가 완료' : '평가 전' }}</span></span>
               <strong>{{ goal.playerName || '득점자 미기록' }}</strong>
               <span class="card-team">{{ teamName(goal.teamId) }} <span>·</span> {{ dateLabel(goal.date) }}</span>
             </button>
@@ -1108,7 +1108,7 @@ onBeforeUnmount(() => {
             <button v-if="rawCoordinatesError" type="button" :disabled="saving || linking" @click="loadRawCoordinates(selected)">RAW 좌표 다시 불러오기</button>
             <fieldset class="estimate-inputs" :disabled="!editing || saving || linking">
               <legend>슈팅·골문 좌표</legend>
-              <p class="muted">{{ selected.manual ? '테스트 골은 좌표를 직접 입력하며, 공격 골대는 자동으로 결정됩니다.' : '경기 입력에서 찍은 RAW 좌표를 그대로 사용하며, 공격 골대는 자동으로 결정됩니다.' }}</p>
+              <p class="muted">{{ selected.manual ? '테스트 골은 좌표를 직접 입력하며, 공격 골대는 자동으로 결정됩니다.' : 'RAW 좌표는 범위를 벗어나면 경계값으로 자동 보정하며, 공격 골대는 자동으로 결정됩니다.' }}</p>
               <div class="coordinate-inputs">
                 <label v-for="field in coordinateFields" :key="field.key">{{ field.label }}
                   <input v-if="selected.manual" v-model.number="estimateDraft[field.key]" type="number" :min="field.min" :max="field.max" step="any" placeholder="좌표 없음">
@@ -1292,7 +1292,7 @@ onBeforeUnmount(() => {
               </label></div>
             </fieldset>
             <fieldset :disabled="approvingRepresentative" class="representative-field">
-              <legend>대표 좌표 확인</legend><p class="muted">{{ !representativeGoal.manual ? '경기 입력에서 찍은 RAW 좌표를 그대로 사용합니다.'
+              <legend>대표 좌표 확인</legend><p class="muted">{{ !representativeGoal.manual ? '경기 입력의 RAW 좌표를 사용하며, 범위를 벗어난 값은 경계값으로 자동 보정합니다.'
                 : representativeProposal.coordinateSource === 'evaluations' ? `분석에서 저장한 좌표를 자동 반영했습니다. 분석관 ${representativeProposal.coordinateSampleCount}명의 항목별 중앙값입니다. 필요한 경우 수정 후 확정하세요.`
                 : '저장된 분석 좌표가 없습니다. 좌표를 입력한 후 확정하세요.' }}</p>
               <div class="coordinate-inputs"><label v-for="field in coordinateFields" :key="field.key">{{ field.label }}
