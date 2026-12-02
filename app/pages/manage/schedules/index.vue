@@ -9,6 +9,7 @@
 import { collection, deleteDoc, deleteField, doc, getDoc, getDocs, orderBy, query, setDoc, Timestamp, type Firestore } from 'firebase/firestore'
 import * as XLSX from 'xlsx'
 import type { MatchDoc, StadiumDoc, TeamDoc, TeamSeasonEntry } from '~/types/schema'
+import { calendarFixture, normalizeCalendarTeam, type CalendarEvent } from '~/utils/calendarFixtures'
 
 const { $db } = useNuxtApp()
 const db = $db as Firestore
@@ -244,6 +245,25 @@ const filteredMatches = computed(() => matches.value
   // 경기 일정은 문서 ID인 gm_id의 오름차순으로 고정한다.
   .sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true })))
 
+// Keep the full season list for duplicate checks; only the table is paged by round.
+const selectedRound = ref('')
+const roundOptions = computed(() => {
+  const labels = [...new Set(filteredMatches.value.map(roundLabel))]
+  return labels.sort((a, b) => a === '-' ? 1 : b === '-' ? -1 : a.localeCompare(b, 'ko', { numeric: true }))
+    .map(value => ({ value, label: value === '-' ? '라운드 미지정' : value }))
+})
+watch([selectedLeague, selectedSeason], () => { selectedRound.value = roundOptions.value[0]?.value || '' })
+watch(roundOptions, options => {
+  if (!options.some(option => option.value === selectedRound.value)) selectedRound.value = options[0]?.value || ''
+}, { immediate: true })
+const roundMatches = computed(() => filteredMatches.value.filter(match => roundLabel(match) === selectedRound.value)
+  .sort((a, b) => `${a.date.replaceAll('.', '-')} ${a.kickoffTime || '99:99'}`.localeCompare(`${b.date.replaceAll('.', '-')} ${b.kickoffTime || '99:99'}`) || a.id.localeCompare(b.id)))
+const roundIndex = computed(() => roundOptions.value.findIndex(option => option.value === selectedRound.value))
+function moveRound(direction: number) {
+  const option = roundOptions.value[roundIndex.value + direction]
+  if (option) selectedRound.value = option.value
+}
+
 const seasonFirstDivisionTeamIds = ref<Set<string>>(new Set())
 let seasonTeamsRequestId = 0
 
@@ -345,8 +365,111 @@ function validateGmIdFormat(raw: string): string {
 const addOpen = ref(false)
 const saving = ref(false)
 const formError = ref('')
+const calendarOpen = ref(false)
+const calendarNotice = ref('')
+interface CalendarScheduleChange {
+  match: MatchRow
+  previousDate: string
+  previousKickoffTime: string
+  date: string
+  kickoffTime: string
+  selected: boolean
+  error: string
+}
+const calendarChanges = ref<CalendarScheduleChange[]>([])
+const updatingCalendar = ref(false)
+watch([selectedLeague, selectedSeason], () => { calendarChanges.value = [] })
+
+async function applyCalendarChanges() {
+  if (updatingCalendar.value) return
+  updatingCalendar.value = true
+  let updated = 0
+  try {
+    for (const change of [...calendarChanges.value].filter(item => item.selected)) {
+      change.error = ''
+      try {
+        const result = await request<{ date: string; kickoffTime: string }>('/api/v1/calendar-import/schedule-time', {
+          method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            gmId: change.match.id, leagueId: change.match.leagueId, seasonId: change.match.seasonId,
+            homeTeamId: change.match.homeTeamId, awayTeamId: change.match.awayTeamId,
+            previousDate: change.previousDate, previousKickoffTime: change.previousKickoffTime || null,
+            date: change.date, kickoffTime: change.kickoffTime,
+          }),
+        })
+        Object.assign(change.match, result)
+        calendarChanges.value = calendarChanges.value.filter(item => item !== change)
+        updated++
+      } catch (e) { change.error = e instanceof Error ? e.message : String(e) }
+    }
+    calendarNotice.value = `${updated}개 경기의 날짜·킥오프를 변경했습니다. 경기 ID와 기존 기록은 유지됩니다.`
+  } finally { updatingCalendar.value = false }
+}
+
+function resolveCalendarTeam(name: string) {
+  if (!name) return ''
+  const normalized = normalizeCalendarTeam(name)
+  const candidates = teams.value.filter(team => [team.id, team.name, team.nameKr, team.nameFull, team.nameShort]
+    .some(label => label && normalizeCalendarTeam(label) === normalized))
+  return candidates.length === 1 ? candidates[0]!.id : ''
+}
+
+function importCalendarEvents(events: CalendarEvent[]) {
+  if (updatingCalendar.value) return
+  let skipped = 0
+  let ambiguous = 0
+  const changes = new Map<string, CalendarScheduleChange>()
+  const conflicts = new Set<string>()
+  const added: BulkRow[] = []
+  const current = bulkRows.value.filter(isBulkRowStarted)
+  const usedSerials = [...current.map(row => Number(row.serial)), Number(nextSerial.value || 1) - 1]
+  let serial = Math.max(...usedSerials.filter(Number.isFinite)) + 1
+  for (const event of events) {
+    const fixture = calendarFixture(event)
+    const homeTeamId = resolveCalendarTeam(fixture.homeName)
+    const awayTeamId = resolveCalendarTeam(fixture.awayName)
+    if (homeTeamId && awayTeamId) {
+      const existing = filteredMatches.value.filter(m => m.homeTeamId === homeTeamId && m.awayTeamId === awayTeamId)
+      if (existing.length) {
+        const match = existing[0]!
+        if (existing.length !== 1 || match.matchType !== 'league'
+          || (fixture.round && match.round && Number(fixture.round) !== match.round)) { ambiguous++; continue }
+        const date = matchDateForStorage(fixture.date)
+        // Unknown kickoff never clears a confirmed time.
+        if (isCompleteMatchDate(fixture.date) && fixture.kickoffTime && isValidKickoff(fixture.kickoffTime)
+          && (match.date.replaceAll('.', '-') !== date || (match.kickoffTime || '') !== fixture.kickoffTime)) {
+          const prior = changes.get(match.id)
+          if (prior && (prior.date !== date || prior.kickoffTime !== fixture.kickoffTime)) conflicts.add(match.id)
+          changes.set(match.id, {
+            match, previousDate: match.date, previousKickoffTime: match.kickoffTime || '',
+            date, kickoffTime: fixture.kickoffTime, selected: false, error: '',
+          })
+        } else skipped++
+        continue
+      }
+      if ([...current, ...added].some(row => row.homeTeamId === homeTeamId && row.awayTeamId === awayTeamId)) { skipped++; continue }
+    }
+    const row = makeBulkRow(serial++)
+    Object.assign(row, {
+      date: fixture.date, kickoffTime: fixture.kickoffTime, round: fixture.round,
+      homeTeamId, awayTeamId, stadiumId: homeTeamId ? teamStadiumId(homeTeamId) || '' : '',
+      calendarSummary: event.summary || '(제목 없음)',
+    })
+    if (bulkGmIdOverride.value && autoPrefix.value) row.editableGmId = `${autoPrefix.value}${row.serial}`
+    added.push(row)
+  }
+  calendarChanges.value = [...changes.values()].filter(change => !conflicts.has(change.match.id))
+  if (calendarChanges.value.length) calendarOpen.value = false
+  if (added.length) {
+    bulkRows.value = [...current, ...added]
+    addOpen.value = true
+    calendarOpen.value = false
+  }
+  calendarNotice.value = `신규 ${added.length}개를 입력 칸에 채웠고, 일정 변경 ${calendarChanges.value.length}개를 찾았습니다.${skipped ? ` 중복·변경 없는 ${skipped}개 제외.` : ''}${ambiguous + conflicts.size ? ` 매칭·일정이 불명확한 ${ambiguous + conflicts.size}개는 수동 확인이 필요합니다.` : ''} 저장·변경 반영 전에 내용을 확인하세요.`
+}
 
 interface BulkRow {
+  calendarSummary?: string
   key: number
   date: string
   kickoffTime: string
@@ -391,7 +514,13 @@ function toggleBulkGmIdOverride() {
 }
 
 function openAdd() {
+  if (saving.value) return
+  if (addOpen.value) {
+    addOpen.value = false
+    return
+  }
   addOpen.value = true
+  if (bulkRows.value.length) return
   formError.value = ''
   bulkGmIdOverride.value = false
   const base = Number(nextSerial.value || 1)
@@ -600,9 +729,10 @@ async function submitAdd() {
         <NuxtLink to="/manage" class="back">← 데이터 관리</NuxtLink>
         <h1>경기 일정 관리</h1>
         <div class="headerActions">
+          <button class="add excelAdd" :disabled="loading || saving" @click="calendarOpen = !calendarOpen">캘린더에서 추가</button>
           <button class="add excelAdd" @click="openExcelPicker">엑셀로 추가</button>
           <input ref="excelInputEl" type="file" accept=".xlsx,.xls,.csv" class="hiddenFileInput" @change="handleExcelFile">
-          <button class="add" @click="openAdd">+ 경기 추가</button>
+          <button class="add" :disabled="saving" :aria-expanded="addOpen" @click="openAdd">+ 경기 추가</button>
         </div>
       </header>
 
@@ -611,23 +741,38 @@ async function submitAdd() {
       <div class="toolbar">
         <div class="filters">
           <label>리그
-            <select v-model="selectedLeague" :disabled="saving">
+            <select v-model="selectedLeague" :disabled="saving || updatingCalendar">
               <option v-for="l in LEAGUES" :key="l.id" :value="l.id">{{ l.label }}</option>
             </select>
           </label>
           <label>시즌
-            <select v-model="selectedSeason" :disabled="saving">
+            <select v-model="selectedSeason" :disabled="saving || updatingCalendar">
               <option v-for="s in seasonsInLeague" :key="s" :value="s">{{ seasonLabel(s) }}</option>
             </select>
           </label>
           <form class="newSeason" @submit.prevent="addSeason">
             <input v-model="newSeasonYear" :disabled="saving" aria-label="새 시즌 시작 연도" inputmode="numeric" maxlength="4" placeholder="시작 연도 (예: 2027)">
-            <button type="submit" :disabled="saving">시즌 추가</button>
+            <button type="submit" :disabled="saving || updatingCalendar">시즌 추가</button>
           </form>
         </div>
         <span>{{ loading ? '불러오는 중...' : `${filteredMatches.length}개 경기` }}</span>
       </div>
       <p v-if="seasonError" class="formErrorMsg">{{ seasonError }}</p>
+      <GoogleCalendarImport v-if="calendarOpen" :key="`${selectedLeague}-${selectedSeason}`" @close="calendarOpen = false" @import="importCalendarEvents" />
+      <p v-if="calendarNotice" class="warnBanner" role="status">{{ calendarNotice }}</p>
+      <section v-if="calendarChanges.length" class="calendarChanges" aria-label="경기 일정 변경 확인">
+        <h2>일정 변경 확인 · {{ calendarChanges.length }}개</h2>
+        <p>선택한 경기의 날짜·킥오프만 변경합니다. 경기 ID·라운드·팀·스코어·입력 기록은 유지됩니다.</p>
+        <div v-for="change in calendarChanges" :key="change.match.id" class="calendarChange">
+          <label><input v-model="change.selected" type="checkbox" :disabled="updatingCalendar"> {{ teamLabel(change.match.homeTeamId) }} vs {{ teamLabel(change.match.awayTeamId) }} <span class="mono">{{ change.match.id }}</span></label>
+          <div>{{ change.previousDate }} {{ change.previousKickoffTime || '시간 미정' }} → <strong>{{ change.date }} {{ change.kickoffTime }}</strong></div>
+          <p v-if="change.error" class="formErrorMsg" role="alert">{{ change.error }}</p>
+        </div>
+        <div class="addActionsRow">
+          <button class="applyBtn" :disabled="updatingCalendar || savingEdit || !calendarChanges.some(change => change.selected)" @click="applyCalendarChanges">{{ updatingCalendar ? '반영 중…' : '선택한 경기 변경 반영' }}</button>
+          <button :disabled="updatingCalendar" @click="calendarChanges = []">닫기</button>
+        </div>
+      </section>
 
       <div v-if="addOpen" class="bulkAddPanel">
         <div class="bulkHeader">
@@ -643,6 +788,7 @@ async function submitAdd() {
         </div>
         <div class="bulkGrid">
           <div v-for="row in bulkRows" :key="row.key" class="bulkCard">
+            <p v-if="row.calendarSummary" class="calendarSource">캘린더: {{ row.calendarSummary }} · 영국 현지 시간 · 팀·라운드·경기장 확인</p>
             <button type="button" class="bulkRemoveBtn" title="이 칸 삭제" @click="removeBulkRow(row.key)">✕</button>
 
             <div class="bulkField bulkFieldLg gmIdRow" :class="{ gmIdExpanded: bulkGmIdOverride }">
@@ -689,12 +835,22 @@ async function submitAdd() {
         </div>
       </div>
 
+      <nav v-if="roundOptions.length" class="roundNavigation" aria-label="경기 라운드 선택">
+        <div class="roundControls">
+          <label>라운드
+            <select v-model="selectedRound" :disabled="savingEdit">
+              <option v-for="option in roundOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
+            </select>
+          </label>
+        </div>
+        <span>{{ roundMatches.length }}개 경기 · 총 {{ filteredMatches.length }}개</span>
+      </nav>
       <div class="matchTable">
         <div class="matchHead">
           <span>gm_id</span><span>날짜/시간</span><span>라운드</span><span>대진</span><span>경기장</span><span>스코어</span><span></span>
         </div>
         <div v-if="!loading && !filteredMatches.length" class="matchEmpty">등록된 경기가 없습니다.</div>
-        <div v-for="m in filteredMatches" :key="m.id" class="matchRow" :class="{ editingRow: editingMatchId === m.id }">
+        <div v-for="m in roundMatches" :key="m.id" class="matchRow" :class="{ editingRow: editingMatchId === m.id }">
           <template v-if="editingMatchId === m.id">
             <span class="mono gmIdCell" :title="m.id">{{ m.id }}</span>
             <span class="editCell">
@@ -732,20 +888,29 @@ async function submitAdd() {
             </span>
             <span>{{ m.score.home }} - {{ m.score.away }}</span>
             <span class="matchRowActions">
-              <button class="editRowBtn" @click="openEditMatch(m)">수정</button>
-              <button class="deleteRowBtn" :disabled="deletingId === m.id" @click="deleteMatch(m)">삭제</button>
+              <button class="editRowBtn" :disabled="updatingCalendar" @click="openEditMatch(m)">수정</button>
+              <button class="deleteRowBtn" :disabled="updatingCalendar || deletingId === m.id" @click="deleteMatch(m)">삭제</button>
             </span>
           </template>
         </div>
       </div>
       <p v-if="editingMatchId && formError" class="formErrorMsg">{{ formError }}</p>
+      <nav v-if="roundOptions.length" class="roundControls roundPagination" aria-label="경기 라운드 이동">
+        <button :disabled="roundIndex <= 0 || savingEdit" @click="selectedRound = roundOptions[0]!.value">&lt;&lt; 맨 앞으로</button>
+        <button :disabled="roundIndex <= 0 || savingEdit" @click="moveRound(-1)">&lt; 이전</button>
+        <span aria-live="polite">{{ roundOptions[roundIndex]?.label }}</span>
+        <button :disabled="roundIndex >= roundOptions.length - 1 || savingEdit" @click="moveRound(1)">다음 &gt;</button>
+        <button :disabled="roundIndex >= roundOptions.length - 1 || savingEdit" @click="selectedRound = roundOptions[roundOptions.length - 1]!.value">맨 뒤로 &gt;&gt;</button>
+      </nav>
     </div>
   </div>
 </template>
 
 <style scoped>
+.calendarChanges{margin:16px 0;padding:16px;border:1px solid #4c8593;border-radius:6px;background:#122029;font-size:13px}.calendarChanges h2{margin:0;font-size:17px}.calendarChanges>p{color:#a4c6d4}.calendarChange{padding:12px 0;border-bottom:1px solid #34404a;display:flex;flex-direction:column;gap:8px}.calendarChange label{display:flex;align-items:center;gap:8px}.calendarChange .mono{color:#8f9baa;font-size:11px}
 .page{width:1280px;height:800px;background:#0b0f17;color:#eee;padding:28px;box-sizing:border-box;overflow-y:auto}.frame{min-height:100%;border:1px solid #29313b;background:#151a21;padding:24px;box-sizing:border-box}header{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:20px;border-bottom:1px solid #29313b;padding-bottom:18px}h1{text-align:center;font-size:26px;margin:0}.back{justify-self:start;color:#9da7b3;text-decoration:none}.add{background:#f0b429;border:0;padding:10px 16px;font-weight:800;border-radius:4px;cursor:pointer}
 .headerActions{justify-self:end;display:flex;gap:8px}
+.headerActions .add{white-space:nowrap;padding:10px 12px}.headerActions button:disabled{opacity:.45;cursor:default}.calendarSource{grid-column:1/-1;margin:0;color:#9ecad7;font-size:12px}
 .excelAdd{background:transparent!important;border:1px solid #f0b429!important;color:#f0b429!important}
 .hiddenFileInput{display:none}
 .newSeason{display:flex;gap:8px;align-items:center}.newSeason input{width:150px;padding:8px;border:1px solid #46515f;border-radius:4px;background:#202731;color:#eee}.newSeason button{padding:8px 12px;border:1px solid #f0b429;border-radius:4px;background:transparent;color:#f0b429;cursor:pointer}.newSeason button:disabled{opacity:.4;cursor:not-allowed}
@@ -787,6 +952,9 @@ async function submitAdd() {
 .addBulkRowBtn:hover{background:rgba(255,255,255,.06)}
 .toolbar{display:flex;justify-content:space-between;align-items:center;margin:20px 0;color:#aab3be}.filters{display:flex;gap:18px;align-items:center}select{margin-left:10px;background:#202731;color:#fff;border:1px solid #4a5563;padding:8px 28px 8px 10px;border-radius:4px}
 .matchTable{border:1px solid #303a48;border-radius:5px;overflow:hidden}
+.roundPagination{justify-content:center;margin-top:20px;padding-bottom:4px}.roundPagination>span{min-width:70px;text-align:center;color:#aab3be;font-size:13px}
+.roundPagination button{font-family:inherit;font-size:13px;font-weight:600;line-height:20px}
+.roundNavigation{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:18px 0 12px;color:#aab3be;font-size:13px}.roundControls{display:flex;align-items:center;gap:12px}.roundControls button{padding:8px 12px;border:1px solid #4a5563;border-radius:4px;background:#202731;color:#eee;cursor:pointer}.roundControls button:disabled{opacity:.4;cursor:default}
 .matchHead,.matchRow{display:grid;grid-template-columns:250px 110px 38px 270px minmax(240px,1fr) 50px 105px;align-items:center;gap:12px;padding:10px 14px}
 .matchHead{background:#202731;color:#8f9baa;font-size:12px;font-weight:800}
 .matchHead>span{text-align:center}
