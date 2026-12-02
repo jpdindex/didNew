@@ -79,14 +79,14 @@ test('selecting a goal loads coordinates directly from RAW without ShotX', async
   c.resetEstimate(goal)
   const pending = c.loadRawCoordinates(goal)
   assert.equal(requestedPath, '/goals/goal-1/raw-coordinates')
-  // A manually edited value must survive the asynchronous fetch.
+  // Real goals: RAW is the only coordinate source, so a stale value is replaced by the fetch.
   c.estimateDraft.value.shootPosY = 250
   resolveRequest({ coordinates })
   await pending
   assert.equal(c.estimateDraft.value.posX, coordinates.posX)
   assert.equal(c.estimateDraft.value.posY, coordinates.posY)
   assert.equal(c.estimateDraft.value.shootPosX, 211)
-  assert.equal(c.estimateDraft.value.shootPosY, 250)
+  assert.equal(c.estimateDraft.value.shootPosY, 275)
   assert.equal(c.automaticGoalX.value, 105)
   c.estimateDraft.value.posX = 99
   assert.equal(c.automaticGoalX.value, 105)
@@ -98,6 +98,13 @@ test('selecting a goal loads coordinates directly from RAW without ShotX', async
   resolveRequest({ coordinates })
   await stale
   assert.equal(c.estimateDraft.value.posX, null)
+  // A coordinate copied into an old evaluation never overrides RAW; TESTGOAL (no RAW) keeps its own input.
+  const saved = { input: { posX: 14.5, posY: 42.6, shootPosX: 119, shootPosY: 262, timeToGoal: .66 } }
+  c.resetEstimate({ recordId: 'goal-2', rawCoordinates: coordinates, myEstimatedShot: saved })
+  assert.equal(c.estimateDraft.value.posX, coordinates.posX)
+  assert.equal(c.estimateDraft.value.timeToGoal, .66)
+  c.resetEstimate({ recordId: 'goal-2', manual: true, myEstimatedShot: saved })
+  assert.equal(c.estimateDraft.value.posX, 14.5)
 })
 
 test('export preserves every analyst, timing, numeric coordinates and approved representative in xlsx', () => {

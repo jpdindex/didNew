@@ -12,6 +12,12 @@ export type EstimatedShot = {
   goalPoint: { x: number; y: number; z: number }; distance: number; averageSpeed: number | null
   height: number | null; launchAngle: number | null
 }
+/** Pitch Y where the ball crosses the goal line. Goal-face X is drawn from the shooter's view,
+ * so attacking x=0 mirrors pitch Y (same projection as goalxDisplay / FootballX build_goalx). */
+export function goalLineY(goalX: 0 | 105, shootPosX: number) {
+  const lateral = (shootPosX - 83) / 381 * 7.32 - 3.66
+  return goalX === 105 ? 34 + lateral : 34 - lateral
+}
 /** Y_MIN is the crossbar; Y_MAX is the ground. Angle is horizontal, not elevation. */
 export function calculateGoalxGeometry(value: Record<string, unknown>) {
   const finite = (key: string, min: number, max: number) => typeof value[key] === 'number'
@@ -22,7 +28,7 @@ export function calculateGoalxGeometry(value: Record<string, unknown>) {
     const goalX = value.goalX === 0 || value.goalX === 105 ? value.goalX : ((value.posX as number) < 50 ? 0 : 105)
     const dx = goalX - (value.posX as number) * 1.05
     const centerY = 34 - (value.posY as number) * .68
-    const crossingY = centerY + ((value.shootPosX as number) - 83) / 381 * 7.32 - 3.66
+    const crossingY = goalLineY(goalX, value.shootPosX as number) - (value.posY as number) * .68
     if (Math.hypot(dx, centerY) > 1e-9 && Math.hypot(dx, crossingY) > 1e-9)
       launchAngle = Math.atan2(Math.abs(dx * crossingY - centerY * dx), dx * dx + centerY * crossingY) * 180 / Math.PI
   }
@@ -34,13 +40,13 @@ export function validEstimatedCoordinates(value: Record<string, unknown>): boole
       && (value[key] as number) >= min && (value[key] as number) <= max)
     && (value.goalX === 0 || value.goalX === 105)
 }
-/** Keep version 3 coefficients/sampling in sync with backend/system/system_goalx.py. */
+/** Keep version 4 coefficients/sampling in sync with backend/system/system_goalx.py. */
 export function estimateGoalShot(input: EstimatedShotInput, grade: 'high' | 'medium' | 'low'): EstimatedShot {
   if (input.shotType === 'H' && (input.playerHeightCm == null || !Number.isFinite(input.playerHeightCm) || input.playerHeightCm < 100 || input.playerHeightCm > 250)) throw new Error('헤딩은 선수관리의 신장이 필요합니다.')
   const startHeightM = input.shotType === 'H' ? input.playerHeightCm! / 100 + .5 : 0
   input = { ...input, jumpHeightM: input.shotType === 'H' ? .5 : 0, startHeightM }
   const start = { x: input.posX * 1.05, y: input.posY * .68, z: startHeightM }
-  const end = { x: input.goalX, y: 34 + (input.shootPosX - 83) / 381 * 7.32 - 3.66, z: (300 - input.shootPosY) / 217 * 2.44 }
+  const end = { x: input.goalX, y: goalLineY(input.goalX, input.shootPosX), z: (300 - input.shootPosY) / 217 * 2.44 }
   const distance = (a: typeof start, b: typeof start) => Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z)
   const curveWeight = { high: .20, medium: .10, low: 0 }[grade]
   const lift = distance(start, end) * curveWeight
@@ -56,7 +62,7 @@ export function estimateGoalShot(input: EstimatedShotInput, grade: 'high' | 'med
       z: start.z + (end.z - start.z) * t + 4 * lift * t * (1 - t) }
   })
   const length = trajectory.slice(1).reduce((sum, point, i) => sum + distance(trajectory[i]!, point), 0)
-  return { input, modelVersion: 3, trajectoryGrade: grade, curveWeight, trajectory, goalPoint: end,
+  return { input, modelVersion: 4, trajectoryGrade: grade, curveWeight, trajectory, goalPoint: end,
     distance: length, averageSpeed: input.timeToGoal ? length / input.timeToGoal * 3.6 : null,
     ...calculateGoalxGeometry(input) }
 }

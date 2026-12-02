@@ -120,7 +120,7 @@ def test_save_persists_per_analyst_estimation_and_preserves_three_grade_categori
     batch = Mock()
     service.db = SimpleNamespace(batch=lambda: batch)
     service.verify_analyst = Mock(return_value="분석관")
-    service._read_goal = Mock(return_value={})
+    service._read_goal = Mock(return_value={"res": "GOAL", "posX": 80, "posY": 50, "shootPosX": 273.5, "shootPosY": 300})
     service._ref = Mock(return_value="goal-ref")
     service.move_legacy_goals = Mock()
     service._write_scope = Mock()
@@ -160,7 +160,7 @@ def test_saved_goal_is_automatic_even_if_client_sends_manual_goal():
     batch = Mock()
     service.db = SimpleNamespace(batch=lambda: batch)
     service.verify_analyst = Mock(return_value="분석관")
-    service._read_goal = Mock(return_value={"half": "H1"})
+    service._read_goal = Mock(return_value={"half": "H1", "posX": 80, "posY": 50, "shootPosX": 273.5, "shootPosY": 300})
     service._recording_direction = Mock(return_value={"fieldSide": "right"})
     service._ref = Mock(return_value="goal-ref")
     service.move_legacy_goals = Mock()
@@ -356,7 +356,7 @@ def test_left_and_right_curves_are_mirrored_in_shooters_frame(goal_x, pos_x, gra
     assert (left["trajectory"][50]["y"] - 34) * forward < 0
     assert (right["trajectory"][50]["y"] - 34) * forward > 0
     assert left["distance"] == pytest.approx(right["distance"])
-    assert left["modelVersion"] == 3
+    assert left["modelVersion"] == 4
 
 
 def test_representative_direction_is_voted_within_selected_trajectory_only():
@@ -381,32 +381,89 @@ def _bulk_approval_source():
     return analysis,raw,{'fieldSide':'left'},POINTS
 
 
-def test_saved_analysis_coordinates_replace_raw_in_approval_and_version():
+def test_real_goal_approval_always_uses_raw_coordinates():
     values=_bulk_approval_source();proposal=representative_proposal(*values)
-    assert proposal['coordinateSource']=='evaluations' and proposal['coordinateSampleCount']==1
-    assert proposal['coordinates']=={'posX':75,'posY':48,'shootPosX':300,'shootPosY':250}
+    assert proposal['coordinateSource']=='raw' and proposal['coordinateSampleCount']==0
+    assert proposal['coordinates']=={'posX':80,'posY':50,'shootPosX':273.5,'shootPosY':300}
     payload=automatic_representative_approval(proposal)
+    payload.coordinates=EstimatedShotInput(**shot_input(posX=10))  # submitted coordinates are ignored
     result=finalize_representative(*values,payload)
-    assert result['estimatedShot']['input']['posX']==75
-    assert values[1]['posX']==80
-    values[0]['evaluations']['one']['estimatedShot']['input']['posX']=70
+    assert result['estimatedShot']['input']['posX']==80
+    assert result['coordinates']=={'posX':80,'posY':50,'shootPosX':273.5,'shootPosY':300}
+    values[1]['posX']=70
     assert representative_proposal(*values)['coordinates']['posX']==70
     with pytest.raises(BackendError,match='변경'):
         finalize_representative(*values,payload)
 
 
-def test_approval_coordinates_use_complete_valid_analyst_samples_and_medians():
-    values=_bulk_approval_source();entries=values[0]['evaluations']
+def test_test_goal_approval_coordinates_use_complete_valid_analyst_samples_and_medians():
+    values=_bulk_approval_source();values[0]['manualGoal']={'home':'A','away':'B'};entries=values[0]['evaluations']
     entries['two']=deepcopy(entries['one']);entries['two']['estimatedShot']['input'].update(posX=65,posY=44,shootPosX=320,shootPosY=200)
     entries['bad']=deepcopy(entries['one']);entries['bad']['estimatedShot']['input']['posX']=-1
     entries['partial']=deepcopy(entries['one']);del entries['partial']['estimatedShot']['input']['shootPosX']
     proposal=representative_proposal(*values)
-    assert proposal['coordinateSampleCount']==2
+    assert proposal['coordinateSource']=='evaluations' and proposal['coordinateSampleCount']==2
     assert proposal['coordinates']=={'posX':70,'posY':46,'shootPosX':310,'shootPosY':225}
     for entry in entries.values():entry['estimatedShot']['input']={'timeToGoal':.8}
     proposal=representative_proposal(*values)
     assert proposal['coordinateSource']=='raw' and proposal['coordinateSampleCount']==0
     assert proposal['coordinates']['posX']==80
+
+
+def test_save_ignores_client_coordinates_for_real_goals():
+    service = GoalAnalysis.__new__(GoalAnalysis)
+    batch = Mock()
+    service.db = SimpleNamespace(batch=lambda: batch)
+    service.verify_analyst = Mock(return_value="분석관")
+    service._read_goal = Mock(return_value={"res": "GOAL", "posX": 80, "posY": 50, "shootPosX": 273.5, "shootPosY": 300})
+    service._recording_direction = Mock(return_value={})
+    service._ref = Mock(return_value="goal-ref")
+    service.move_legacy_goals = Mock()
+    service._write_scope = Mock()
+    service._read_analysis_state = Mock(return_value={})
+    service._persist_rating = Mock()
+    payload = EvaluationInput(artistry="high", defense="medium", trajectory="low",
+                              estimatedShot=shot_input(posX=60, posY=10, shootPosX=100, shootPosY=100, timeToGoal=.7))
+    service.save("match", "H", "record", "analyst", payload)
+    saved = batch.set.call_args.args[1]["evaluations"]["analyst"]["estimatedShot"]["input"]
+    assert {key: saved[key] for key in ("posX", "posY", "shootPosX", "shootPosY", "timeToGoal")} == {
+        "posX": 80, "posY": 50, "shootPosX": 273.5, "shootPosY": 300, "timeToGoal": .7}
+    service._read_goal.return_value = {"res": "GOAL", "posX": 80}
+    with pytest.raises(BackendError, match="RAW"):
+        service.save("match", "H", "record", "analyst", payload)
+
+
+def test_rebuild_rederives_saved_estimates_from_raw_and_keeps_analyst_inputs():
+    service = GoalAnalysis.__new__(GoalAnalysis)
+    record = {"res": "GOAL", "half": "H1", "posX": 80, "posY": 50, "shootPosX": 273.5, "shootPosY": 300}
+    raw_ref = Mock()
+    raw_ref.get.return_value.to_dict.return_value = record
+    raw_ref.parent.parent.get.return_value.to_dict.return_value = {}
+    service._record_ref = Mock(return_value=raw_ref)
+    service._shot_context = Mock(return_value={"shotType": "S", "playerHeightCm": None, "jumpHeightM": 0, "startHeightM": 0})
+    stale = estimate_shot(EstimatedShotInput(**shot_input(posX=70, timeToGoal=.9, curveDirection="left")), "medium")
+    analysis = {"gmId": "m", "side": "H", "recordId": "r", "evaluations": {
+        "a": {"grades": {"trajectory": "medium"}, "curveDirection": "left", "estimatedShot": stale},
+        "b": {"grades": {"trajectory": "low"}, "estimatedShot": None}}}
+    updates = service._raw_estimate_updates(analysis, None)
+    assert set(updates) == {"a"}
+    assert updates["a"]["input"]["posX"] == 80
+    assert updates["a"]["input"]["timeToGoal"] == .9 and updates["a"]["input"]["curveDirection"] == "left"
+    analysis["evaluations"]["a"]["estimatedShot"] = updates["a"]
+    assert service._raw_estimate_updates(analysis, None) == {}
+    assert service._raw_estimate_updates({**analysis, "manualGoal": {}}, None) == {}
+
+
+def test_goal_face_x_is_mirrored_for_the_left_goal():
+    right = estimate_shot(EstimatedShotInput(**shot_input(posX=90, posY=40, shootPosX=119, shootPosY=262)), "low")
+    left = estimate_shot(EstimatedShotInput(**shot_input(posX=10, posY=60, shootPosX=119, shootPosY=262, goalX=0)), "low")
+    assert left["distance"] == pytest.approx(right["distance"])
+    assert left["goalPoint"]["y"] == pytest.approx(68 - right["goalPoint"]["y"])
+    assert coordinate_geometry(left["input"])["launchAngle"] == pytest.approx(coordinate_geometry(right["input"])["launchAngle"])
+    # Close-range goal at the near post (left goal): straight ~2.8m, not across the goal mouth.
+    near = estimate_shot(EstimatedShotInput(**shot_input(posX=2.5746652935118437, posY=44.479495268138805,
+                                                         shootPosX=452, shootPosY=241, goalX=0)), "low")
+    assert near["distance"] == pytest.approx(2.8, abs=.05)
 
 
 @pytest.mark.parametrize('change', [
@@ -447,3 +504,26 @@ def test_bulk_api_requires_manager_and_valid_bounded_goal_list(monkeypatch):
     assert client.post(path,json={'goals':[{**goal,'gmId':'bad/path'}]}).status_code==422
     assert client.post(path,json={'goals':[goal]}).status_code==200
     service.approve_representatives.assert_called_once()
+
+
+def test_persist_rating_writes_raw_refreshed_estimates_by_field_path(monkeypatch):
+    from backend.system import system_goalx
+    monkeypatch.setattr(system_goalx.firestore, "transactional", lambda function: function)
+    service = GoalAnalysis.__new__(GoalAnalysis)
+    service.analyses = Mock()
+    service.db = Mock()
+    stale = estimate_shot(EstimatedShotInput(**shot_input(posX=70)), "low")
+    fresh = estimate_shot(EstimatedShotInput(**shot_input()), "low")
+    snapshot = Mock(exists=True)
+    snapshot.to_dict.return_value = {"evaluations": {"analyst.1": {
+        "grades": {"artistry": "high", "defense": "high", "trajectory": "low"}, "estimatedShot": stale}}}
+    ref = Mock()
+    ref.get.return_value = snapshot
+    service._raw_estimate_updates = Mock(return_value={"analyst.1": fresh})
+    transaction = Mock()
+    result = service._persist_rating(ref, "operator", sync_rules=False, refresh_raw=True)
+    updates = transaction.update.call_args if transaction.update.called else service.db.transaction.return_value.update.call_args
+    written = updates.args[1]
+    assert written["evaluations.`analyst.1`.estimatedShot"] == fresh
+    assert written["rating"]["ratingMetrics"]["distance"] == pytest.approx(fresh["distance"])
+    assert result["ratingMetrics"]["distance"] == pytest.approx(fresh["distance"])

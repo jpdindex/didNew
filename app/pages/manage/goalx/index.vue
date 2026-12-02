@@ -264,8 +264,10 @@ function resetEstimate(goal?: Goal) {
     jumpHeightM: raw.jumpHeightM ?? saved?.jumpHeightM, startHeightM: raw.startHeightM ?? saved?.startHeightM }
   curveDirection.value = goal?.myGrades?.trajectory === 'low' ? null : goal?.myCurveDirection ?? saved?.curveDirection ?? null
   rawGoalX.value = raw.goalX === 0 || raw.goalX === 105 ? raw.goalX : null
+  // Real goals: RAW is the only coordinate source. TESTGOAL has no RAW, so the analyst's saved input is used.
   estimateDraft.value = {
-    ...Object.fromEntries(coordinateFields.map(field => [field.key, saved?.[field.key] ?? raw[field.key] ?? null])),
+    ...Object.fromEntries(coordinateFields.map(field => [field.key,
+      (goal?.manual ? saved?.[field.key] ?? raw[field.key] : raw[field.key] ?? saved?.[field.key]) ?? null])),
     timeToGoal: saved?.timeToGoal ?? null,
   }
 }
@@ -276,7 +278,6 @@ async function loadRawCoordinates(goal?: Goal) {
   if (!goal || goal.manual) return
   const controller = new AbortController()
   rawCoordinatesRequest = controller
-  const initial = { ...estimateDraft.value }
   loadingRawCoordinates.value = true
   try {
     const { coordinates } = await request<{ coordinates: RawCoordinates }>(pathOf(goal) + '/raw-coordinates', { signal: controller.signal })
@@ -285,9 +286,7 @@ async function loadRawCoordinates(goal?: Goal) {
     shotContext.value = { shotType: coordinates.shotType, playerHeightCm: coordinates.playerHeightCm,
       jumpHeightM: coordinates.jumpHeightM, startHeightM: coordinates.startHeightM }
     rawGoalX.value = coordinates.goalX === 0 || coordinates.goalX === 105 ? coordinates.goalX : null
-    for (const { key } of coordinateFields) {
-      if (initial[key] == null && estimateDraft.value[key] == null) estimateDraft.value[key] = coordinates[key] ?? null
-    }
+    for (const { key } of coordinateFields) estimateDraft.value[key] = coordinates[key] ?? null
   } catch (error) {
     if (!controller.signal.aborted && selectedKey.value === keyOf(goal)) rawCoordinatesError.value = errorMessage(error)
   } finally {
@@ -349,6 +348,9 @@ function compareRounds(a: Round, b: Round) {
 function errorMessage(error: unknown) { return error instanceof Error ? error.message : '요청을 처리하지 못했습니다.' }
 function formatMetric(value: number | null | undefined, unit: string) {
   return value == null ? '—' : value.toLocaleString('ko-KR', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + ' ' + unit
+}
+function formatCoordinate(value: number | null | '' | undefined) {
+  return typeof value === 'number' && Number.isFinite(value) ? String(Math.round(value * 100) / 100) : ''
 }
 function normalize(value: string) { return value.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '') }
 
@@ -1106,10 +1108,11 @@ onBeforeUnmount(() => {
             <button v-if="rawCoordinatesError" type="button" :disabled="saving || linking" @click="loadRawCoordinates(selected)">RAW 좌표 다시 불러오기</button>
             <fieldset class="estimate-inputs" :disabled="!editing || saving || linking">
               <legend>슈팅·골문 좌표</legend>
-              <p class="muted">RAW 좌표를 기본값으로 사용하며, 공격 골대는 자동으로 결정됩니다.</p>
+              <p class="muted">{{ selected.manual ? '테스트 골은 좌표를 직접 입력하며, 공격 골대는 자동으로 결정됩니다.' : '경기 입력에서 찍은 RAW 좌표를 그대로 사용하며, 공격 골대는 자동으로 결정됩니다.' }}</p>
               <div class="coordinate-inputs">
                 <label v-for="field in coordinateFields" :key="field.key">{{ field.label }}
-                  <input v-model.number="estimateDraft[field.key]" type="number" :min="field.min" :max="field.max" step="any" placeholder="좌표 없음">
+                  <input v-if="selected.manual" v-model.number="estimateDraft[field.key]" type="number" :min="field.min" :max="field.max" step="any" placeholder="좌표 없음">
+                  <input v-else :value="formatCoordinate(estimateDraft[field.key])" type="text" readonly placeholder="좌표 없음">
                 </label>
               </div>
               <p class="muted">슈팅 X·Y: 경기장 0–100%. 골문 결과 X: 83–464, Y: 83(상단)–300(지면).</p>
@@ -1289,9 +1292,12 @@ onBeforeUnmount(() => {
               </label></div>
             </fieldset>
             <fieldset :disabled="approvingRepresentative" class="representative-field">
-              <legend>대표 좌표 확인</legend><p class="muted">{{ representativeProposal.coordinateSource === 'evaluations' ? `분석에서 저장한 좌표를 자동 반영했습니다. 분석관 ${representativeProposal.coordinateSampleCount}명의 항목별 중앙값입니다.` : '저장된 분석 좌표가 없어 RAW 좌표를 사용합니다.' }} 필요한 경우 수정 후 확정하세요.</p>
+              <legend>대표 좌표 확인</legend><p class="muted">{{ !representativeGoal.manual ? '경기 입력에서 찍은 RAW 좌표를 그대로 사용합니다.'
+                : representativeProposal.coordinateSource === 'evaluations' ? `분석에서 저장한 좌표를 자동 반영했습니다. 분석관 ${representativeProposal.coordinateSampleCount}명의 항목별 중앙값입니다. 필요한 경우 수정 후 확정하세요.`
+                : '저장된 분석 좌표가 없습니다. 좌표를 입력한 후 확정하세요.' }}</p>
               <div class="coordinate-inputs"><label v-for="field in coordinateFields" :key="field.key">{{ field.label }}
-                <input v-model.number="representativeCoordinates[field.key]" type="number" :min="field.min" :max="field.max" step="any" placeholder="좌표 없음">
+                <input v-if="representativeGoal.manual" v-model.number="representativeCoordinates[field.key]" type="number" :min="field.min" :max="field.max" step="any" placeholder="좌표 없음">
+                <input v-else :value="formatCoordinate(representativeCoordinates[field.key])" type="text" readonly placeholder="좌표 없음">
               </label></div>
               <dl class="measurements" aria-label="대표 좌표 계산 데이터">
                 <div><dt>골라인 통과 높이</dt><dd>{{ formatMetric(calculateGoalxGeometry({ ...representativeCoordinates, goalX: representativeProposal.directionGoalX }).height, 'm') }}</dd></div>
@@ -1355,6 +1361,7 @@ onBeforeUnmount(() => {
 .coordinate-inputs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .coordinate-inputs label { display: grid; gap: 5px; font-size: 12px; }
 .coordinate-inputs input, .coordinate-inputs select { box-sizing: border-box; min-width: 0; width: 100%; }
+.coordinate-inputs input[readonly] { cursor: default; border-style: dashed; }
 .time-card { min-width: 0; margin: 20px 0 16px; padding: 18px 20px; border: 1px solid #314b46; border-radius: 14px; background: linear-gradient(120deg, #182d2b 0%, #101e24 75%); transition: border-color .2s, box-shadow .2s; }
 .time-card.is-running { border-color: #92dcb7; box-shadow: inset 0 0 0 1px #a4e7c91a; }
 .time-legend { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }

@@ -20,6 +20,7 @@ from google.api_core.exceptions import GoogleAPICallError, NotFound
 from google.auth.exceptions import GoogleAuthError
 from google.cloud import firestore, storage
 from google.cloud.firestore_v1.base_query import FieldFilter
+from google.cloud.firestore_v1.field_path import FieldPath
 from google.oauth2.service_account import Credentials
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -55,7 +56,7 @@ def rating_rules():
              "gradeFactors": GRADE_FACTORS, "analystPoints": ANALYST_POINTS,
              "distanceStarts": list(DISTANCE_STARTS), "speedStarts": list(SPEED_STARTS),
              "metricFactors": list(METRIC_FACTORS), "metricWeights": METRIC_WEIGHTS,
-             "metricSource": "analyst_estimated_coordinates_and_goal_line_time",
+             "metricSource": "raw_coordinates_and_analyst_goal_line_time",
              "speedFormula": "distance / timeToGoal * 3.6", "aggregation": "median",
              "headingJumpM": HEADING_JUMP_M, "headingStartFormula": "playerHeightCm / 100 + headingJumpM",
              "원본 출처": "backend/system/system_goalx.py::goal_rating / rating_rules / estimate_shot",
@@ -63,7 +64,8 @@ def rating_rules():
     rules["rulesHash"] = fingerprint({"rules": rules, "calculation": inspect.getsource(goal_rating),
                                       "estimation": inspect.getsource(estimate_shot), "inputModel": inspect.getsource(EstimatedShotInput),
                                       "shotContext": inspect.getsource(shot_context),
-                                      "geometry": inspect.getsource(coordinate_geometry)})
+                                      "geometry": inspect.getsource(coordinate_geometry),
+                                      "goalLine": inspect.getsource(goal_line_y)})
     return rules
 
 
@@ -171,6 +173,19 @@ class EstimatedShotInput(BaseModel):
         return self
 
 
+RAW_COORDINATE_FIELDS = ("posX", "posY", "shootPosX", "shootPosY")
+
+
+def goal_line_y(goal_x, shoot_pos_x):
+    """Pitch Y where the ball crosses the goal line.
+
+    Goal-face X is drawn from the shooter's view, so attacking x=0 mirrors pitch Y
+    (same projection as the 3D display / FootballX build_goalx).
+    """
+    lateral = (shoot_pos_x - 83) / 381 * 7.32 - 3.66
+    return 34 + lateral if goal_x == 105 else 34 - lateral
+
+
 def coordinate_geometry(value):
     """Goal-line height and horizontal deviation from the goal-center direction."""
     values = {key: number(value.get(key)) for key in ("posX", "posY", "shootPosX", "shootPosY", "goalX")}
@@ -182,7 +197,7 @@ def coordinate_geometry(value):
         goal_x = values["goalX"] if values["goalX"] in (0, 105) else (0 if values["posX"] < 50 else 105)
         dx = goal_x - values["posX"] * 1.05
         center_y = 34 - values["posY"] * .68
-        crossing_y = center_y + (values["shootPosX"] - 83) / 381 * 7.32 - 3.66
+        crossing_y = goal_line_y(goal_x, values["shootPosX"]) - values["posY"] * .68
         if hypot(dx, center_y) > 1e-9 and hypot(dx, crossing_y) > 1e-9:
             angle = degrees(atan2(abs(dx * crossing_y - center_y * dx), dx * dx + center_y * crossing_y))
     return {"height": height, "launchAngle": angle,
@@ -191,7 +206,7 @@ def coordinate_geometry(value):
 
 def estimate_shot(value: EstimatedShotInput, grade: str):
     start = (value.posX * 1.05, value.posY * .68, value.startHeightM)
-    end = (value.goalX, 34 + (value.shootPosX - 83) / 381 * 7.32 - 3.66,
+    end = (value.goalX, goal_line_y(value.goalX, value.shootPosX),
            (300 - value.shootPosY) / 217 * 2.44)
     # Peak lift above the straight segment = distance * fixed type coefficient.
     weight = {"high": .20, "medium": .10, "low": 0}[grade]
@@ -209,10 +224,25 @@ def estimate_shot(value: EstimatedShotInput, grade: str):
         points.append({"x": x + (dy / horizontal * bend * arc if horizontal else 0),
                        "y": y - (dx / horizontal * bend * arc if horizontal else 0), "z": z + lift * arc})
     length = sum(dist(tuple(a.values()), tuple(b.values())) for a, b in zip(points, points[1:]))
-    return {"input": value.model_dump(), "modelVersion": 3, "trajectoryGrade": grade,
+    return {"input": value.model_dump(), "modelVersion": 4, "trajectoryGrade": grade,
             "curveWeight": weight, "trajectory": points, "goalPoint": points[-1],
             "distance": length, "averageSpeed": length / value.timeToGoal * 3.6 if value.timeToGoal else None,
             **coordinate_geometry(value.model_dump())}
+
+
+def raw_shot_input(record, recording, context, saved=None):
+    """Real goals use only the match-input RAW coordinates; analysts own time and curve.
+
+    Returns None when RAW coordinates or the heading height are missing.
+    """
+    saved = saved or {}
+    coordinates = {key: number(record.get(key)) for key in RAW_COORDINATE_FIELDS}
+    try:
+        return EstimatedShotInput.model_validate({
+            **coordinates, "goalX": automatic_goal_x(record, recording, coordinates["posX"]),
+            "timeToGoal": saved.get("timeToGoal"), "curveDirection": saved.get("curveDirection"), **context})
+    except ValueError:
+        return None
 
 
 class RepresentativeApproval(BaseModel):
@@ -263,7 +293,8 @@ def representative_proposal(analysis, record, recording, points):
             times.append(value)
     fields = {"posX": (0, 100), "posY": (0, 100), "shootPosX": (83, 464), "shootPosY": (83, 300)}
     samples = []
-    for entry in evaluations.values():
+    # Real goals: RAW is the only coordinate source. TESTGOAL has no RAW, so analysts' inputs are used.
+    for entry in evaluations.values() if analysis.get("manualGoal") else ():
         saved = (entry.get("estimatedShot") or {}).get("input") or {}
         if all(number(saved.get(key)) is not None and low <= saved[key] <= high for key, (low, high) in fields.items()):
             samples.append(saved)
@@ -322,17 +353,23 @@ def finalize_representative(analysis, record, recording, points, payload):
     if payload.trajectory != "low" and payload.curveDirection not in proposal["curveDirectionCandidates"][payload.trajectory]:
         raise BackendError("최다 선택된 좌우 방향 중 하나를 선택하세요.", 422, "goalx_invalid_representative_direction")
     estimation = None
-    if payload.coordinates:
+    manual = bool(analysis.get("manualGoal"))
+    if payload.coordinates or not manual:
         if proposal.get("shotType") == "H" and proposal.get("playerHeightCm") is None:
             raise BackendError("헤딩은 선수 신장을 반영해 평가를 다시 저장한 후 대표 승인하세요.", 422, "goalx_heading_height_missing")
-        value = EstimatedShotInput.model_validate({**payload.coordinates.model_dump(),
-            "goalX": automatic_goal_x(record, recording, payload.coordinates.posX), "timeToGoal": proposal["timeToGoal"],
-            "curveDirection": payload.curveDirection, **shot_context(record, analysis=analysis),
-        })
-        estimation = estimate_shot(value, payload.trajectory)
+        context = shot_context(record, analysis=analysis)
+        if manual:
+            value = EstimatedShotInput.model_validate({**payload.coordinates.model_dump(),
+                "goalX": automatic_goal_x(record, recording, payload.coordinates.posX), "timeToGoal": proposal["timeToGoal"],
+                "curveDirection": payload.curveDirection, **context,
+            })
+        else:  # Submitted coordinates are ignored: the approval always uses RAW.
+            value = raw_shot_input(record, recording, context,
+                                   {"timeToGoal": proposal["timeToGoal"], "curveDirection": payload.curveDirection})
+        estimation = estimate_shot(value, payload.trajectory) if value else None
     rating = goal_rating({**analysis, "representative": {"estimatedShot": estimation}})
     return {**proposal, **rating, "trajectory": payload.trajectory, "curveDirection": payload.curveDirection, "estimatedShot": estimation,
-            "coordinates": payload.coordinates.model_dump(include={"posX", "posY", "shootPosX", "shootPosY"}) if payload.coordinates else None,
+            "coordinates": {key: estimation["input"][key] for key in RAW_COORDINATE_FIELDS} if estimation else None,
             "schemaVersion": 2}
 
 
@@ -615,8 +652,8 @@ class GoalAnalysis:
         self.db = self.did.db
         self.analyses = self.db.collection(COLLECTION)
 
-    def _persist_rating(self, ref, uid, *, sync_rules=True):
-        """Write only the derived rating and the read-only rules mirror."""
+    def _persist_rating(self, ref, uid, *, sync_rules=True, refresh_raw=False):
+        """Write the derived rating, RAW-derived estimates (refresh_raw) and the read-only rules mirror."""
         settings_ref = self.analyses.document("_settings")
         rules = rating_rules()
 
@@ -627,12 +664,18 @@ class GoalAnalysis:
             if not snapshot.exists:
                 return None
             analysis = snapshot.to_dict() or {}
+            updates = {}
+            if refresh_raw:
+                for analyst, shot in self._raw_estimate_updates(analysis, transaction).items():
+                    analysis["evaluations"][analyst]["estimatedShot"] = shot
+                    updates[FieldPath("evaluations", analyst, "estimatedShot").to_api_repr()] = shot
             result = goal_rating(analysis)
             previous = {key: value for key, value in (analysis.get("rating") or {}).items()
                         if key not in ("calculatedAt", "calculatedBy")}
             if previous != result:
-                transaction.update(ref, {"rating": {**result, "calculatedAt": firestore.SERVER_TIMESTAMP,
-                                                    "calculatedBy": uid}})
+                updates["rating"] = {**result, "calculatedAt": firestore.SERVER_TIMESTAMP, "calculatedBy": uid}
+            if updates:
+                transaction.update(ref, updates)
             if sync_rules and (settings.get("goalxRatingRules") or {}).get("rulesHash") != rules["rulesHash"]:
                 transaction.set(settings_ref, {"goalxRatingRules": rules}, merge=True)
             return result
@@ -640,7 +683,10 @@ class GoalAnalysis:
         return persist(self.db.transaction())
 
     def rebuild_ratings(self, scope, uid, progress):
-        """Rebuild ratings without writing evaluations, coordinates or approvals."""
+        """Rebuild ratings and re-derive evaluation estimates from current RAW coordinates.
+
+        Analysts' grades, time and curve direction and representative approvals are not written.
+        """
         league, season_id = scope["leagueId"], scope["seasonId"]
         collection = self._goal_collection(season_id, league)
         fixtures = {}
@@ -672,7 +718,7 @@ class GoalAnalysis:
                 selected = isinstance(round_no, int) and (scope.get("roundFrom") is None or round_no >= scope["roundFrom"])
                 selected = selected and (scope.get("roundTo") is None or round_no <= scope["roundTo"])
             if selected:
-                result = self._persist_rating(snapshot.reference, uid, sync_rules=False)
+                result = self._persist_rating(snapshot.reference, uid, sync_rules=False, refresh_raw=True)
                 counts["processed"] += 1
                 counts["rebuilt"] += int(result is not None)
                 counts["incomplete"] += int(result is not None and result["score"] is None)
@@ -822,6 +868,33 @@ class GoalAnalysis:
             return True
 
         return move(self.db.transaction())
+
+    @staticmethod
+    def _is_test_goal(gm_id, side, record_id):
+        return gm_id.startswith(TEST_GOAL_PREFIX) and gm_id == record_id and side == "H"
+
+    def _raw_estimate_updates(self, analysis, transaction):
+        """Re-derive saved estimates from current RAW; analysts keep grade, time and curve."""
+        gm_id, side, record_id = analysis.get("gmId"), analysis.get("side"), analysis.get("recordId")
+        if analysis.get("manualGoal") or not (gm_id and side in ("H", "A") and record_id):
+            return {}
+        raw_ref = self._record_ref(gm_id, side, record_id)
+        record = raw_ref.get(transaction=transaction, timeout=15).to_dict() or {}
+        if record.get("res") not in GOAL_RESULTS:
+            return {}
+        recording = raw_ref.parent.parent.get(transaction=transaction, field_paths=["fieldSide", "fieldSideEx"], timeout=15).to_dict() or {}
+        context = self._shot_context(record)
+        updates = {}
+        for uid, entry in (analysis.get("evaluations") or {}).items():
+            saved = (entry.get("estimatedShot") or {}).get("input")
+            if not saved:
+                continue
+            value = raw_shot_input(record, recording, context,
+                                   {**saved, "curveDirection": entry.get("curveDirection") or saved.get("curveDirection")})
+            shot = estimate_shot(value, entry["grades"]["trajectory"]) if value else None
+            if shot and shot != entry.get("estimatedShot"):
+                updates[uid] = shot
+        return updates
 
     def _record_ref(self, gm_id, side, record_id):
         return self.db.collection("matches").document(gm_id).collection("recordings").document(side).collection("records").document(record_id)
@@ -1106,11 +1179,17 @@ class GoalAnalysis:
         self._write_scope(batch, ref)
         estimation_input = getattr(grades, "estimatedShot", None)
         if estimation_input:
-            goal_x = automatic_goal_x(record, self._recording_direction(gm_id, side, record_id), estimation_input.posX)
+            recording = self._recording_direction(gm_id, side, record_id)
             metadata = self._shot_context(record)
             if metadata["shotType"] == "H" and metadata["playerHeightCm"] is None:
                 raise BackendError("선수관리에서 신장을 입력한 후 헤딩 평가를 저장하세요.", 422, "goalx_heading_height_missing")
-            estimation_input = EstimatedShotInput.model_validate({**estimation_input.model_dump(), "goalX": goal_x, **metadata})
+            if self._is_test_goal(gm_id, side, record_id):
+                goal_x = automatic_goal_x(record, recording, estimation_input.posX)
+                estimation_input = EstimatedShotInput.model_validate({**estimation_input.model_dump(), "goalX": goal_x, **metadata})
+            else:  # Coordinates are not analyst input: always the match-input RAW.
+                estimation_input = raw_shot_input(record, recording, metadata, estimation_input.model_dump())
+                if estimation_input is None:
+                    raise BackendError("경기 입력 RAW 좌표가 없어 추정 궤적을 저장할 수 없습니다.", 422, "goalx_raw_coordinates_missing")
         estimation = estimate_shot(estimation_input, grades.trajectory) if estimation_input else None
         batch.set(ref, {
             "gmId": gm_id, "side": side, "recordId": record_id,
