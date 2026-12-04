@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { calculateGoalxGeometry, estimateGoalShot, validEstimatedCoordinates, goalxEstimationSheets, type CurveDirection, type ShotType, type EstimatedShot, type EstimatedShotInput, type GoalxExportRecord } from '~/utils/goalx'
+import { calculateGoalxGeometry, estimateGoalShot, validEstimatedCoordinates, goalxEstimationSheets, type CurveDirection, type ShotFoot, type ShotType, type EstimatedShot, type EstimatedShotInput, type GoalxExportRecord } from '~/utils/goalx'
 type Grade = 'high' | 'medium' | 'low'
 type Category = 'artistry' | 'defense' | 'trajectory'
 type Grades = Record<Category, Grade>
@@ -13,6 +13,7 @@ type Season = { id: string; leagueId: string; name: string; from: string | null;
 type Round = { id: string; latestDate: string; earliestDate: string }
 type Team = { name: string; aliases: string[] }
 type Analysis = {
+  myShotFoot?: ShotFoot | null
   myCurveDirection: CurveDirection | null
   representative: { status: 'approved' | 'needs_review'; approvedBy: string; approvedAt: string } | null
   myEstimatedShot: EstimatedShot | null
@@ -38,6 +39,7 @@ type Shot = {
   scoreboard: { home: string | null; away: string | null; clock: string | null }
 }
 type RepresentativeProposal = ShotContext & {
+  shotFootCounts: Partial<Record<ShotFoot, number>>; shotFootCandidates: ShotFoot[]
   sourceVersion: string; evaluationCount: number; categoryScores: Record<Category, number>; score: number | null
   trajectoryCounts: Partial<Record<Grade, number>>; trajectoryCandidates: Grade[]
   curveDirectionCounts: Record<'high' | 'medium', Partial<Record<CurveDirection, number>>>
@@ -56,7 +58,7 @@ function categoryPoints(category: Category, grade: Grade) {
 const grades: Grade[] = ['high', 'medium', 'low']
 const labels = { high: '상', medium: '중', low: '하' }
 const trajectoryLabels = { high: '딥 커브', medium: '커브', low: '스트레이트' }
-const curveDirectionLabels = { left: '좌', right: '우' }
+const curveDirectionLabels = { left: '좌', center: '중앙', right: '우' }
 const coordinateFields = [
   { key: 'posX', label: '슈팅 X (%)', min: 0, max: 100 },
   { key: 'posY', label: '슈팅 Y (%)', min: 0, max: 100 },
@@ -135,7 +137,7 @@ const representativeEstimate = computed(() => {
   const proposal = representativeProposal.value
   if (!proposal || (proposal.shotType === 'H' && proposal.playerHeightCm == null) || !representativeTrajectory.value || !representativeCoordinatesValid.value || !representativeDirectionValid.value) return null
   const goalX = proposal.directionGoalX ?? (Number(representativeCoordinates.value.posX) < 50 ? 0 : 105)
-  return estimateGoalShot({ ...representativeCoordinates.value, shotType: proposal.shotType, playerHeightCm: proposal.playerHeightCm, goalX, timeToGoal: proposal.timeToGoal,
+  return estimateGoalShot({ ...representativeCoordinates.value, shotType: proposal.shotType, shotFoot: representativeShotFoot.value, playerHeightCm: proposal.playerHeightCm, goalX, timeToGoal: proposal.timeToGoal,
     curveDirection: representativeTrajectory.value === 'low' ? null : representativeCurveDirection.value } as EstimatedShotInput, representativeTrajectory.value)
 })
 const leagueSeasons = computed(() => {
@@ -219,6 +221,8 @@ const linking = ref(false)
 const shot = ref<Shot | null>(null)
 const showShot = ref(false)
 const curveDirection = ref<CurveDirection | null>(null)
+const shotFoot = ref<ShotFoot>('R')
+const representativeShotFoot = ref<ShotFoot>('R')
 const curveDirectionRequired = computed(() => draft.value.trajectory === 'high' || draft.value.trajectory === 'medium')
 const curveDirectionValid = computed(() => !curveDirectionRequired.value || curveDirection.value != null)
 const loadingRawCoordinates = ref(false)
@@ -244,7 +248,7 @@ const estimatedTimeValid = computed(() => estimateDraft.value.timeToGoal == null
     && estimateDraft.value.timeToGoal > 0 && estimateDraft.value.timeToGoal <= 600))
 const estimatedPreview = computed(() => {
   if (!headingHeightValid.value || !estimatedCoordinatesValid.value || !estimatedTimeValid.value || !draft.value.trajectory || !curveDirectionValid.value) return null
-  return estimateGoalShot({ ...estimateDraft.value, ...shotContext.value, goalX: automaticGoalX.value,
+  return estimateGoalShot({ ...estimateDraft.value, ...shotContext.value, shotFoot: shotFoot.value, goalX: automaticGoalX.value,
     curveDirection: draft.value.trajectory === 'low' ? null : curveDirection.value } as EstimatedShotInput, draft.value.trajectory)
 })
 const hasEstimateCoordinates = computed(() => coordinateFields.some(field => estimateDraft.value[field.key] != null && estimateDraft.value[field.key] !== ''))
@@ -263,6 +267,7 @@ function resetEstimate(goal?: Goal) {
   shotContext.value = { shotType: raw.shotType ?? saved?.shotType, playerHeightCm: raw.playerHeightCm ?? saved?.playerHeightCm,
     jumpHeightM: raw.jumpHeightM ?? saved?.jumpHeightM, startHeightM: raw.startHeightM ?? saved?.startHeightM }
   curveDirection.value = goal?.myGrades?.trajectory === 'low' ? null : goal?.myCurveDirection ?? saved?.curveDirection ?? null
+  shotFoot.value = goal?.myShotFoot ?? saved?.shotFoot ?? 'R'
   rawGoalX.value = raw.goalX === 0 || raw.goalX === 105 ? raw.goalX : null
   // Real goals: RAW is the only coordinate source. TESTGOAL has no RAW, so the analyst's saved input is used.
   estimateDraft.value = {
@@ -748,6 +753,7 @@ async function openRepresentative(goal: Goal) {
     const { proposal } = await request<{ proposal: RepresentativeProposal }>(pathOf(goal) + '/representative', { signal: controller.signal })
     if (controller.signal.aborted) return
     representativeProposal.value = proposal
+    representativeShotFoot.value = proposal.shotFootCandidates?.[0] ?? 'R'
     representativeCoordinates.value = Object.fromEntries(coordinateFields.map(({ key }) => [key, proposal.coordinates[key] ?? null]))
     representativeTrajectory.value = proposal.trajectoryCandidates.length === 1 ? proposal.trajectoryCandidates[0] : undefined
     chooseRepresentativeDirection()
@@ -777,6 +783,7 @@ async function approveRepresentative() {
     const { analysis } = await request<{ analysis: Analysis }>(pathOf(goal) + '/representative', {
       method: 'PUT', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ sourceVersion: proposal.sourceVersion, trajectory: representativeTrajectory.value,
+        shotFoot: proposal.shotType === 'H' ? null : representativeShotFoot.value,
         curveDirection: representativeTrajectory.value === 'low' ? null : representativeCurveDirection.value,
         coordinates: representativeEstimate.value?.input ?? null }),
     })
@@ -846,7 +853,7 @@ async function saveGrades() {
   try {
     const { analysis } = await request<{ analysis: Analysis }>(pathOf(goal) + '/evaluation', {
       method: 'PUT', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...draft.value, curveDirection: draft.value.trajectory === 'low' ? null : curveDirection.value,
+      body: JSON.stringify({ ...draft.value, shotFoot: shotContext.value.shotType === 'H' ? null : shotFoot.value, curveDirection: draft.value.trajectory === 'low' ? null : curveDirection.value,
         estimatedShot: estimatedPreview.value?.input ?? null }),
     })
     patchGoal(goal, analysis)
@@ -1032,9 +1039,9 @@ onBeforeUnmount(() => {
                 <div v-if="category.key === 'trajectory' && editing && curveDirectionRequired" class="curve-direction">
                   <p>어느 방향으로 휘었나요? <small>슈팅자가 골대를 바라보는 기준 · 점수 미반영</small></p>
                   <div class="choices">
-                    <label v-for="direction in (['left', 'right'] as const)" :key="direction" :class="{ chosen: curveDirection === direction }">
+                    <label v-for="direction in (['left', 'center', 'right'] as const)" :key="direction" :class="{ chosen: curveDirection === direction }">
                       <input v-model="curveDirection" type="radio" name="curve-direction" :value="direction" required>
-                      <span>{{ direction === 'left' ? '↶ 좌' : '우 ↷' }}</span>
+                      <span>{{ curveDirectionLabels[direction] }}</span>
                     </label>
                   </div>
                 </div>
@@ -1044,6 +1051,16 @@ onBeforeUnmount(() => {
                 <div v-if="!editing && selected.myGrades" class="saved-grade">
                   <strong>{{ category.key === 'trajectory' ? trajectoryLabels[selected.myGrades[category.key]] : labels[selected.myGrades[category.key]] }}</strong>
                   <span>{{ categoryPoints(category.key, selected.myGrades[category.key]) }}점</span>
+                </div>
+                <div v-if="category.key === 'trajectory' && (shotContext.shotType === 'S' || shotContext.shotType === 'R')" class="curve-direction">
+                  <p>사용 발 <small>점수 미반영</small></p>
+                  <div v-if="editing" class="choices">
+                    <label v-for="foot in (['L', 'R'] as const)" :key="foot" :class="{ chosen: shotFoot === foot }">
+                      <input v-model="shotFoot" type="radio" name="shot-foot" :value="foot" required>
+                      <span>{{ foot === 'L' ? '왼발' : '오른발' }}</span>
+                    </label>
+                  </div>
+                  <strong v-else>{{ shotFoot === 'L' ? '왼발' : '오른발' }}</strong>
                 </div>
               </fieldset>
             </div>
@@ -1132,7 +1149,7 @@ onBeforeUnmount(() => {
               <div><dt>추정 궤적 거리</dt><dd>{{ formatMetric(estimatedPreview.distance, 'm') }}</dd></div>
               <div><dt>추정 평균 속도</dt><dd>{{ formatMetric(estimatedPreview.averageSpeed, 'km/h') }}</dd></div>
             </dl>
-            <p class="muted">선택한 궤적 유형과 {{ curveDirection ? curveDirectionLabels[curveDirection] + ' 방향' : '방향' }}을 반영한 추정 궤적입니다. 좌·우는 슈팅자가 골대를 바라보는 기준이며, 궤적 길이로 평균 속도를 계산합니다.</p>
+            <p class="muted">선택한 궤적 유형과 {{ curveDirection ? curveDirectionLabels[curveDirection] + ' 방향' : '방향' }}을 반영한 추정 궤적입니다. 좌·우는 슈팅자가 골대를 바라보는 기준이며, 중앙은 좌우 휘어짐 없는 포물선입니다. 궤적 길이로 평균 속도를 계산합니다.</p>
           </section>
           <section v-if="showShot" id="goalx-shotx" class="shot-panel">
             <h3>ShotX 영상과 측정값</h3>
@@ -1273,6 +1290,13 @@ onBeforeUnmount(() => {
               <div><dt>대표 평균 총점</dt><dd>{{ formatMetric(representativeProposal.score, '점') }}</dd></div>
               <div><dt>소요시간 중앙값</dt><dd>{{ formatMetric(representativeProposal.timeToGoal, '초') }} <small>측정 {{ representativeProposal.timeSampleCount }}건</small></dd></div>
             </dl>
+            <fieldset v-if="representativeProposal.shotType === 'S' || representativeProposal.shotType === 'R'" :disabled="approvingRepresentative" class="representative-field">
+              <legend>대표 사용 발 · 점수 미반영</legend>
+              <div class="choices"><label v-for="foot in representativeProposal.shotFootCandidates" :key="foot" :class="{ chosen: representativeShotFoot === foot }">
+                <input v-model="representativeShotFoot" type="radio" name="representative-foot" :value="foot" required>
+                <span>{{ foot === 'L' ? '왼발' : '오른발' }}</span><small>{{ representativeProposal.shotFootCounts[foot] ?? 0 }}명</small>
+              </label></div>
+            </fieldset>
             <fieldset :disabled="approvingRepresentative" class="representative-field">
               <legend>대표 궤적</legend>
               <p class="muted">{{ representativeProposal.trajectoryCandidates.length > 1 ? '최다 선택이 동률입니다. 대표 유형을 선택해 주세요.' : '분석관들이 가장 많이 선택한 유형입니다.' }}</p>

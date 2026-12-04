@@ -316,6 +316,10 @@ def _merge_command_order(data, store, root, current, body, kind, scope, control,
                 if all(_newer_edit(stamp, version) for version in versions.values()):
                     merged['deleted'] = True
                     orders['deleted'] = _edit_order(stamp, orders.get('deleted'))
+            elif old.get('deleted'):
+                # Event IDs are never reused. A delayed autosave is not an
+                # explicit restore, even if its edit timestamp is newer.
+                merged, orders = old, versions
             elif versions.get('deleted') and not _newer_edit(stamp, versions.get('deleted')):
                 merged, orders = old, versions
             else:

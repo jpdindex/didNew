@@ -106,6 +106,69 @@ function environment(transport, indexedDB = fakeIndexedDB(), nativeBatch = false
 
 async function settle() { for (let i = 0; i < 40; i++) await Promise.resolve() }
 
+for (const entity of ['record', 'card', 'sub']) for (const keepOtherRecord of [false, true]) test(`queued ${entity} deletion prunes only unsent matching events (keep other: ${keepOtherRecord})`, async () => {
+  const held = deferred(), writes = []
+  let revision = 0
+  const env = environment(async (url, options = {}) => {
+    if (!options.method) return { status: 'ok', revision: 0, roomEpoch: 0 }
+    const body = JSON.parse(options.body)
+    writes.push(body)
+    if (writes.length === 1) await held.promise
+    return { commandId: body.commandId, savedRevision: ++revision, roomEpoch: 0 }
+  })
+  await env.room.observe('m', 'H', 0)
+  const kind = entity === 'sub' ? 'setup' : 'draft'
+  const scope = entity === 'sub' ? 'substitutions' : entity === 'card' ? 'cards' : 'records'
+  const deletedField = entity === 'sub' ? 'deletedSubIds' : entity === 'card' ? 'deletedCardIds' : 'deletedRecordIds'
+  const draft = rows => ({ syncScope: scope,
+    payload: { records: entity === 'record' ? rows : [], cards: entity === 'card' ? rows : [] },
+    clientState: { subs: entity === 'sub' ? rows : [] } })
+  const rowsOf = body => entity === 'sub' ? body.clientState.subs : entity === 'card' ? body.payload.cards : body.payload.records
+  const first = env.room.submit('m', 'H', kind, draft([{ id: 'in-flight' }]))
+  while (!writes.length) await settle()
+  const queued = env.room.submit('m', 'H', kind, draft([{ id: 'r' }, ...(keepOtherRecord ? [{ id: 'other' }] : [])]))
+  await settle()
+  const deletion = env.room.submit('m', 'H', kind, { ...draft([]), [deletedField]: ['r'] })
+  await settle()
+  held.resolve()
+  const results = await Promise.all([first, queued, deletion])
+  assert.equal(results[0], true)
+  assert.equal(results[1], keepOtherRecord)
+  assert.equal(results[2], true)
+  assert.deepEqual(rowsOf(writes[0]), [{ id: 'in-flight' }])
+  assert.ok(writes.slice(1).every(body => rowsOf(body).every(row => row.id !== 'r')))
+  assert.ok(writes.some(body => body[deletedField]?.includes('r')))
+  if (keepOtherRecord) assert.ok(writes.some(body => rowsOf(body).some(row => row.id === 'other')))
+  assert.equal(env.indexedDB.rows.size, 0)
+})
+
+for (const entity of ['record', 'card', 'sub']) test(`confirmed remote ${entity} deletion prunes an unsent edit but preserves an attempted request`, async () => {
+  const held = deferred(), writes = []
+  let revision = 0
+  const env = environment(async (url, options = {}) => {
+    if (!options.method) return { status: 'ok', revision: 0, roomEpoch: 0 }
+    const body = JSON.parse(options.body)
+    writes.push(body)
+    if (writes.length === 1) await held.promise
+    return { commandId: body.commandId, savedRevision: ++revision, roomEpoch: 0 }
+  })
+  await env.room.observe('m', 'H', 0)
+  const kind = entity === 'sub' ? 'setup' : 'draft'
+  const body = { syncScope: entity === 'sub' ? 'substitutions' : entity === 'card' ? 'cards' : 'records',
+    payload: { records: entity === 'record' ? [{ id: 'r' }] : [], cards: entity === 'card' ? [{ id: 'r' }] : [] },
+    clientState: { subs: entity === 'sub' ? [{ id: 'r' }] : [] } }
+  const deletedField = entity === 'sub' ? 'deletedSubIds' : entity === 'card' ? 'deletedCardIds' : 'deletedRecordIds'
+  const first = env.room.submit('m', 'H', kind, body)
+  while (!writes.length) await settle()
+  const second = env.room.submit('m', 'H', kind, body)
+  await settle()
+  await env.room.observeDelta('m', 'H', { type: 'delta', revision: 2, roomEpoch: 0, [deletedField]: ['r'] })
+  held.resolve()
+  assert.deepEqual(await Promise.all([first, second]), [true, false])
+  assert.equal(writes.length, 1)
+  assert.deepEqual(writes[0].payload, body.payload)
+})
+
 test('input preview waits for its current request and only follows up with the latest records', async () => {
   const timers = new Map()
   const requests = []
@@ -416,6 +479,84 @@ function shotPointer(x = 50, y = 20) {
     closest: () => ({ getBoundingClientRect: () => rect }),
   } }
 }
+
+test('INPUT actions commit on touch-down once, with keyboard and pointer cancellation supported', () => {
+  const source = fs.readFileSync(path.resolve(__dirname, '../pages/DidInput.vue'), 'utf8')
+  const controls = source.slice(source.indexOf('const pressing ='), source.indexOf('function commitShootAct('))
+  const vibrations = [], animations = []
+  const context = vm.createContext({ ref: value => ({ value }), computed: getter => ({ get value() { return getter() } }),
+    navigator: { vibrate: duration => vibrations.push(duration) } })
+  vm.runInContext(transformSync(controls, { loader: 'ts' }).code, context)
+  let commits = 0
+  const pointer = { pointerId: 1, pointerType: 'touch', isPrimary: true, button: 0, clientX: 10, clientY: 10,
+    preventDefault() {}, currentTarget: { setPointerCapture() {}, animate: (frames, options) => animations.push(options),
+      getBoundingClientRect: () => ({ left: 0, top: 0, right: 100, bottom: 100 }) } }
+  for (const key of ['C', 'P', 'K', 'F', 'X', 'B', 'S', 'H', 'R']) {
+    const before = commits
+    context.pressStart(key, pointer, () => commits++)
+    assert.equal(commits, before + 1, `${key} must commit before pointerup`)
+    context.pressEnd(key, pointer)
+    context.pressKeyboard({ detail: 1 }, () => commits++)
+    assert.equal(commits, before + 1, `${key} must not repeat on release/click`)
+  }
+  context.pressStart('P', { ...pointer, isPrimary: false }, () => commits++)
+  context.pressStart('P', { ...pointer, pointerType: 'mouse', button: 2 }, () => commits++)
+  assert.equal(commits, 9)
+  assert.equal(vibrations.length, 9)
+  assert.ok(vibrations.every(duration => duration === 12))
+  assert.equal(animations.length, 9)
+  context.pressStart('P', pointer, () => commits++)
+  context.pressCancel(pointer)
+  context.pressStart('K', pointer, () => commits++)
+  context.pressEnd('K', pointer)
+  assert.equal(commits, 11)
+  context.pressKeyboard({ detail: 0 }, () => commits++)
+  assert.equal(commits, 12)
+  // Blocked vibration or animation cannot prevent a match input.
+  context.navigator.vibrate = () => { throw new Error('not supported') }
+  const failingAnimation = { ...pointer, currentTarget: { ...pointer.currentTarget, animate() { throw new Error('not supported') } } }
+  context.pressStart('P', failingAnimation, () => commits++)
+  assert.equal(commits, 13)
+  context.pressEnd('P', pointer)
+})
+
+test('release INPUT mode commits only inside the button, cancels safely, and remembers the device choice', () => {
+  const source = fs.readFileSync(path.resolve(__dirname, '../pages/DidInput.vue'), 'utf8')
+  const controls = source.slice(source.indexOf('const pressing ='), source.indexOf('function commitShootAct('))
+  const preferences = new Map()
+  const context = vm.createContext({ ref: value => ({ value }), computed: getter => ({ get value() { return getter() } }),
+    localStorage: { getItem: key => preferences.get(key), setItem: (key, value) => preferences.set(key, value) } })
+  vm.runInContext(transformSync(controls, { loader: 'ts' }).code, context)
+  let commits = 0
+  const pointer = { pointerId: 1, pointerType: 'touch', isPrimary: true, button: 0, clientX: 10, clientY: 10,
+    preventDefault() {}, currentTarget: { setPointerCapture() {}, getBoundingClientRect: () => ({ left: 0, top: 0, right: 100, bottom: 100 }) } }
+  context.setInputTriggerMode('release')
+  assert.equal(context.readInputTriggerMode(), 'release')
+  for (const key of ['C', 'P', 'K', 'F', 'X', 'B', 'S', 'H', 'R']) {
+    const before = commits
+    context.pressStart(key, pointer, () => commits++)
+    assert.equal(commits, before)
+    context.pressEnd(key, pointer)
+    assert.equal(commits, before + 1)
+    context.pressKeyboard({ detail: 1 }, () => commits++)
+    assert.equal(commits, before + 1)
+  }
+  context.pressStart('P', pointer, () => commits++)
+  context.pressEnd('P', { ...pointer, clientX: 150 })
+  assert.equal(commits, 9)
+  context.pressStart('P', pointer, () => commits++)
+  context.pressCancel(pointer)
+  context.pressEnd('P', pointer)
+  assert.equal(commits, 9)
+  context.pressStart('P', pointer, () => commits++)
+  context.setInputTriggerMode('press')
+  context.pressEnd('P', pointer)
+  assert.equal(commits, 9)
+  context.pressStart('P', pointer, () => commits++)
+  assert.equal(commits, 10)
+  context.pressEnd('P', pointer)
+  assert.equal(commits, 10)
+})
 
 async function flushRecordSaves(env) {
   await env.tick()
@@ -1156,6 +1297,78 @@ function collaborationEnvironment(queued = [], snapshotReader) {
   }
   return { game, initial, collaboration, handlers, commands, recoveryTimers, intervals, socketState, advance: ms => { now += ms }, receive: event => receive(event), receiveRoom: event => receiveRoom(event) }
 }
+
+test('confirmed ACT deletion clears a pending local edit and cannot be undone by echoes', async () => {
+  const env = collaborationEnvironment()
+  await env.collaboration.start(env.game, env.handlers, env.initial); await settle()
+  const stale = { ...env.game.records[0], playerId: 'local-edit' }
+  env.game.records = [stale]
+  env.collaboration.markLocalRecords([stale])
+  env.receive({ type: 'mutation', event: { type: 'delta', gmId: 'm', side: 'H', roomEpoch: 0,
+    revision: 6, deletedRecordIds: ['r'] } })
+  assert.equal(env.game.records.length, 0)
+  env.collaboration.markLocalRecords([stale])
+  assert.equal(env.collaboration.mergeRemoteRecords([stale], [stale]).length, 0)
+  // A stale autosave ACK must not recreate the deleted ID, even if it has a newer revision.
+  env.receiveRoom({ ackCommand: { commandId: 'old', kind: 'draft', request: {} },
+    event: { type: 'delta', gmId: 'm', side: 'H', roomEpoch: 0, revision: 7,
+      records: [{ ...env.initial.payload.records[0], playerId: 'old' }] } })
+  assert.equal(env.game.records.length, 0)
+  env.collaboration.stop()
+})
+
+test('a recovery snapshot confirms deletion despite a pending local ACT edit', async () => {
+  const env = collaborationEnvironment()
+  await env.collaboration.start(env.game, env.handlers, env.initial); await settle()
+  const stale = { ...env.game.records[0], playerId: 'local-edit' }
+  env.game.records = [stale]
+  env.collaboration.markLocalRecords([stale])
+  env.receiveRoom({ ...env.initial, revision: 6, deletedRecordIds: ['r'], payload: { ...env.initial.payload, records: [] } })
+  assert.equal(env.game.records.length, 0)
+  env.collaboration.stop()
+})
+
+for (const snapshot of [false, true]) test(`card and substitution deletions clear pending edits and reject stale echoes (snapshot: ${snapshot})`, async () => {
+  const env = collaborationEnvironment()
+  const lineup = [{ playerId: 'one', slot: 'gk', type: 'START', order: 1 }]
+  const card = { id: 'c', half: 'H1', halfSeconds: 1, playerId: 'one', card: 'Y' }
+  const sub = { id: 's', half: 'H2', seconds: 1, outPlayer: 'one', inPlayer: 'two' }
+  env.initial.payload.cards = [card]
+  env.initial.inputSetup = { formationKey: '4-3-3', fieldSide: 'left', inputMode: '분석', lineup, subs: [sub], revision: 1 }
+  await env.collaboration.start(env.game, env.handlers, env.initial); await settle()
+  env.game.cards[0].player = 'local-edit'
+  env.collaboration.markLocalCards(env.game)
+  env.game.subs[0].seconds = 2
+  await env.collaboration.syncSetup(env.game, 'substitutions')
+  if (snapshot) {
+    env.receiveRoom({ ...env.initial, revision: 6, deletedCardIds: ['c'],
+      payload: { ...env.initial.payload, cards: [] },
+      inputSetup: { ...env.initial.inputSetup, revision: 2, subs: [], deletedSubIds: ['s'] } })
+  } else {
+    env.receive({ type: 'mutation', event: { type: 'delta', gmId: 'm', side: 'H', roomEpoch: 0,
+      revision: 6, deletedCardIds: ['c'], deletedSubIds: ['s'] } })
+  }
+  assert.equal(env.game.cards.length, 0)
+  assert.equal(env.game.subs.length, 0)
+  env.receiveRoom({ ackCommand: { commandId: 'stale', kind: 'draft', request: {} },
+    event: { type: 'delta', gmId: 'm', side: 'H', roomEpoch: 0, revision: 7, cards: [card], subs: [sub] } })
+  assert.equal(env.game.cards.length, 0)
+  assert.equal(env.game.subs.length, 0)
+  env.collaboration.stop()
+})
+
+test('a substitution deleted before its add ACK still sends its deletion', async () => {
+  const env = collaborationEnvironment()
+  env.initial.inputSetup = { formationKey: '4-3-3', fieldSide: 'left', inputMode: '분석',
+    lineup: [{ playerId: 'one', slot: 'gk', type: 'START', order: 1 }], subs: [], revision: 1 }
+  await env.collaboration.start(env.game, env.handlers, env.initial); await settle()
+  env.game.subs = [{ id: 's', half: 'H2', seconds: 1, outPlayer: 'one', inPlayer: 'two' }]
+  await env.collaboration.syncSetup(env.game, 'substitutions')
+  env.game.subs = []
+  await env.collaboration.syncSetup(env.game, 'substitutions')
+  assert.deepEqual(Array.from(env.commands.at(-1).request.deletedSubIds), ['s'])
+  env.collaboration.stop()
+})
 
 test('unjoined lobby never reads full history or starts polling and upgrades after joining', async () => {
   const env = collaborationEnvironment([], async () => { throw new Error('view-only lobby must not read a Draft') })

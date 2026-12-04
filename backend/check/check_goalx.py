@@ -25,6 +25,45 @@ def shot_input(**changes):
             "goalX": 105, "timeToGoal": .5, **changes}
 
 
+@pytest.mark.parametrize("grade", ["high", "medium"])
+def test_center_direction_is_a_parabola_without_lateral_bend(grade):
+    value = EstimatedShotInput(**shot_input(curveDirection="center", shotType="S", shotFoot="L"))
+    shot = estimate_shot(value, grade)
+    assert shot["input"]["shotFoot"] == "L"
+    assert all(point["y"] == pytest.approx(34) for point in shot["trajectory"])
+    assert shot["trajectory"][50]["z"] > 0
+    assert shot["trajectory"][0]["z"] == shot["trajectory"][-1]["z"] == 0
+    payload = EvaluationInput(artistry="high", defense="medium", trajectory=grade,
+                              curveDirection="center", shotFoot="L", estimatedShot=value)
+    assert payload.estimatedShot.shotFoot == "L"
+
+
+def test_legacy_foot_defaults_right_and_heading_has_no_foot():
+    assert EstimatedShotInput(**shot_input(shotType="S")).shotFoot == "R"
+    assert EstimatedShotInput(**shot_input(shotType="R")).shotFoot == "R"
+    assert EstimatedShotInput(**shot_input(shotType="H", playerHeightCm=180, shotFoot="L")).shotFoot is None
+    source = _bulk_approval_source()
+    source[1]["act"] = "S"
+    proposal = representative_proposal(*source)
+    assert proposal["shotFootCandidates"] == ["R"]
+    assert automatic_representative_approval(proposal).shotFoot == "R"
+
+
+def test_representative_preserves_left_foot_and_center_direction():
+    source = _bulk_approval_source()
+    source[1]["act"] = "R"
+    for entry in source[0]["evaluations"].values():
+        entry.update(shotFoot="L", curveDirection="center")
+        entry["grades"]["trajectory"] = "medium"
+    proposal = representative_proposal(*source)
+    assert proposal["shotFootCandidates"] == ["L"]
+    payload = automatic_representative_approval(proposal)
+    assert payload.shotFoot == "L" and payload.curveDirection == "center"
+    result = finalize_representative(*source, payload)
+    assert result["shotFoot"] == result["estimatedShot"]["input"]["shotFoot"] == "L"
+    assert result["estimatedShot"]["input"]["curveDirection"] == "center"
+
+
 def test_arc_lengths_endpoints_and_average_speed():
     shots = [estimate_shot(EstimatedShotInput(**shot_input()), grade) for grade in ("high", "medium", "low")]
     assert shots[0]["distance"] > shots[1]["distance"] > shots[2]["distance"]
@@ -115,7 +154,8 @@ def test_invalid_or_degenerate_coordinates_do_not_fabricate_angle():
     assert coordinate_geometry({"shootPosY": float("nan")})["height"] is None
 
 
-def test_delivery_adds_geometry_from_existing_approved_coordinates_without_reapproval():
+@pytest.mark.parametrize("foot", [None, "L", "R"])
+def test_delivery_adds_geometry_from_existing_approved_coordinates_without_reapproval(foot):
     from backend.system import system_goalx
     record = {**shot_input(shootPosY=83), "date": "2026-11-21", "clock": "12:34",
               "playerName": "Example Player", "playerNameEn": "Example Player",
@@ -124,12 +164,15 @@ def test_delivery_adds_geometry_from_existing_approved_coordinates_without_reapp
                 "evaluations": {"analyst": {"grades": {"artistry": "high", "defense": "medium", "trajectory": "low"},
                                                 "estimatedShot": {"input": shot_input(shootPosY=83)}}}}
     proposal = representative_proposal(analysis, record, {}, POINTS)
-    payload = RepresentativeApproval(sourceVersion=proposal["sourceVersion"], trajectory="low", coordinates=shot_input(shootPosY=83))
+    payload = RepresentativeApproval(sourceVersion=proposal["sourceVersion"], trajectory="low", shotFoot=foot, coordinates=shot_input(shootPosY=83))
     analysis["representative"] = finalize_representative(analysis, record, {}, POINTS, payload)
     analysis["representative"]["points"] = POINTS.copy()
     # Simulate an approval saved before the derived geometry fields existed.
     for key in ("height", "launchAngle", "calculationVersion", "angleReference"):
         analysis["representative"]["estimatedShot"].pop(key, None)
+    if foot is None:
+        analysis["representative"].pop("shotFoot")
+        analysis["representative"]["estimatedShot"]["input"].pop("shotFoot")
     analysis["rating"] = system_goalx.goal_rating(analysis)
     approval_before = deepcopy(analysis["representative"])
     docs = {"GoalAalysis/_settings": {}, "GoalAalysis/TESTGOAL/seasons/test/goals/manual-one": analysis}
@@ -143,12 +186,14 @@ def test_delivery_adds_geometry_from_existing_approved_coordinates_without_reapp
     assert report["validation_passed"], report["errors"]
     data = report["documents"][0]["data"]
     assert data["schemaVersion"] == 4
+    assert data["shotFoot"] == data["renderInput"]["shotFoot"] == (foot or "R")
     assert data["metrics"]["height"] == pytest.approx(2.44)
     assert data["metrics"]["launchAngle"] == pytest.approx(0)
     assert analysis["representative"] == approval_before
 
 
-def test_save_persists_per_analyst_estimation_and_preserves_three_grade_categories():
+@pytest.mark.parametrize("foot", ["L", "R"])
+def test_save_persists_per_analyst_estimation_and_preserves_three_grade_categories(foot):
     service = GoalAnalysis.__new__(GoalAnalysis)
     batch = Mock()
     service.db = SimpleNamespace(batch=lambda: batch)
@@ -160,7 +205,7 @@ def test_save_persists_per_analyst_estimation_and_preserves_three_grade_categori
     service._read_analysis_state = Mock(return_value={"saved": True})
     service._persist_rating = Mock()
     service._recording_direction = Mock(return_value={})
-    payload = EvaluationInput(artistry="high", defense="medium", trajectory="high", curveDirection="left", estimatedShot=shot_input())
+    payload = EvaluationInput(artistry="high", defense="medium", trajectory="high", curveDirection="left", shotFoot=foot, estimatedShot=shot_input())
     assert service.save("match", "H", "record", "analyst", payload) == {"saved": True}
     row = batch.set.call_args.args[1]["evaluations"]["analyst"]
     assert set(row["grades"]) == set(Grades.model_fields)
@@ -172,6 +217,7 @@ def test_save_persists_per_analyst_estimation_and_preserves_three_grade_categori
     assert state["score"] == 94
     assert row["curveDirection"] == "left"
     assert state["myCurveDirection"] == "left"
+    assert row["shotFoot"] == state["myShotFoot"] == row["estimatedShot"]["input"]["shotFoot"] == foot
 
 
 @pytest.mark.parametrize("half,recording,pos_x,expected", [
@@ -207,7 +253,7 @@ def test_saved_goal_is_automatic_even_if_client_sends_manual_goal():
     assert saved["goalPoint"]["x"] == 0
 
 
-@pytest.mark.parametrize("direction", [None, "left", "right"])
+@pytest.mark.parametrize("direction", [None, "left", "center", "right"])
 @pytest.mark.parametrize("goal_x", [0, 105])
 def test_browser_and_server_generate_identical_curves(direction, goal_x):
     root = Path(__file__).resolve().parents[2]

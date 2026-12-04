@@ -158,7 +158,8 @@ class EstimatedShotInput(BaseModel):
     shootPosY: float = Field(ge=83, le=300, allow_inf_nan=False)
     goalX: Literal[0, 105]
     timeToGoal: float | None = Field(default=None, gt=0, le=600, allow_inf_nan=False)
-    curveDirection: Literal["left", "right"] | None = None
+    curveDirection: Literal["left", "center", "right"] | None = None
+    shotFoot: Literal["L", "R"] | None = "R"
     shotType: Literal["S", "R", "H"] | None = None
     playerHeightCm: float | None = Field(default=None, ge=100, le=250, allow_inf_nan=False)
     jumpHeightM: float = Field(default=0, ge=0, le=1, allow_inf_nan=False)
@@ -166,6 +167,7 @@ class EstimatedShotInput(BaseModel):
 
     @model_validator(mode="after")
     def contact_height(self):
+        self.shotFoot = None if self.shotType == "H" else self.shotFoot or "R"
         if self.shotType == "H" and self.playerHeightCm is None:
             raise ValueError("헤딩은 선수관리의 신장이 필요합니다.")
         self.jumpHeightM = HEADING_JUMP_M if self.shotType == "H" else 0
@@ -250,7 +252,8 @@ def raw_shot_input(record, recording, context, saved=None):
     try:
         return EstimatedShotInput.model_validate({
             **coordinates, "goalX": automatic_goal_x(record, recording, coordinates["posX"]),
-            "timeToGoal": saved.get("timeToGoal"), "curveDirection": saved.get("curveDirection"), **context})
+            "timeToGoal": saved.get("timeToGoal"), "curveDirection": saved.get("curveDirection"),
+            "shotFoot": saved.get("shotFoot", "R"), **context})
     except ValueError:
         return None
 
@@ -260,12 +263,13 @@ class RepresentativeApproval(BaseModel):
     sourceVersion: str = Field(pattern=r"^[a-f0-9]{64}$")
     trajectory: Literal["high", "medium", "low"]
     coordinates: EstimatedShotInput | None = None
-    curveDirection: Literal["left", "right"] | None = None
+    curveDirection: Literal["left", "center", "right"] | None = None
+    shotFoot: Literal["L", "R"] | None = "R"
 
     @model_validator(mode="after")
     def required_curve_direction(self):
         if self.trajectory != "low" and self.curveDirection is None:
-            raise ValueError("딥 커브·커브는 좌우 방향을 선택해야 합니다.")
+            raise ValueError("딥 커브·커브는 좌·중앙·우 방향을 선택해야 합니다.")
         if self.trajectory == "low":
             self.curveDirection = None
         return self
@@ -292,10 +296,13 @@ def representative_proposal(analysis, record, recording, points):
         votes = Counter()
         for entry in evaluations.values():
             direction = entry.get("curveDirection") or ((entry.get("estimatedShot") or {}).get("input") or {}).get("curveDirection")
-            if entry["grades"]["trajectory"] == grade and direction in ("left", "right"):
+            if entry["grades"]["trajectory"] == grade and direction in ("left", "center", "right"):
                 votes[direction] += 1
         direction_counts[grade] = dict(votes)
-        direction_candidates[grade] = [direction for direction in ("left", "right") if not votes or votes[direction] == max(votes.values())]
+        direction_candidates[grade] = [direction for direction in ("left", "center", "right") if not votes or votes[direction] == max(votes.values())]
+    foot_counts = Counter(entry.get("shotFoot") or ((entry.get("estimatedShot") or {}).get("input") or {}).get("shotFoot") or "R"
+                          for entry in evaluations.values()) if record.get("act") in ("S", "R") else Counter()
+    foot_candidates = [foot for foot in ("L", "R") if foot_counts and foot_counts[foot] == max(foot_counts.values())]
     times = []
     for entry in evaluations.values():
         value = ((entry.get("estimatedShot") or {}).get("input") or {}).get("timeToGoal")
@@ -319,6 +326,7 @@ def representative_proposal(analysis, record, recording, points):
             "categoryScores": scores, "score": rating["score"], "trajectoryCounts": dict(counts),
             "trajectoryCandidates": modes, "timeToGoal": median(times) if times else None,
             "curveDirectionCounts": direction_counts, "curveDirectionCandidates": direction_candidates,
+            "shotFootCounts": dict(foot_counts), "shotFootCandidates": foot_candidates,
             "timeSampleCount": len(times), "coordinates": coordinates, "goalX": goal_x,
             "coordinateSource": "evaluations" if samples else "raw", "coordinateSampleCount": len(samples),
             "directionGoalX": goal_x if direction_known else None, **shot_context(record, analysis=analysis),
@@ -333,6 +341,10 @@ def automatic_representative_approval(proposal):
     if len(candidates) != 1:
         raise BackendError("궤적 유형이 동률이라 직접 검토가 필요합니다.", 422, "goalx_bulk_trajectory_tie")
     grade = candidates[0]
+    feet = proposal.get("shotFootCandidates") or ["R"]
+    if len(feet) != 1:
+        raise BackendError("사용 발이 동률이라 직접 검토가 필요합니다.", 422, "goalx_bulk_foot_tie")
+    foot = None if proposal.get("shotType") == "H" else feet[0]
     direction = None
     if grade != "low":
         directions = (proposal.get("curveDirectionCandidates") or {}).get(grade) or []
@@ -343,7 +355,7 @@ def automatic_representative_approval(proposal):
         raise BackendError("헤딩 선수의 신장이 없습니다.", 422, "goalx_heading_height_missing")
     try:
         coordinates = EstimatedShotInput.model_validate({**proposal["coordinates"], "goalX": proposal["goalX"],
-            "timeToGoal": proposal["timeToGoal"], "curveDirection": direction,
+            "timeToGoal": proposal["timeToGoal"], "curveDirection": direction, "shotFoot": foot,
             **{key: proposal.get(key) for key in ("shotType", "playerHeightCm", "startHeightM")},
             "jumpHeightM": proposal.get("jumpHeightM", 0)})
     except (ValueError, KeyError):
@@ -351,7 +363,7 @@ def automatic_representative_approval(proposal):
     if estimate_shot(coordinates, grade)["distance"] <= 0:
         raise BackendError("유효한 슈팅 거리를 계산할 수 없습니다.", 422, "goalx_bulk_distance_invalid")
     return RepresentativeApproval(sourceVersion=proposal["sourceVersion"], trajectory=grade,
-                                  curveDirection=direction, coordinates=coordinates)
+                                  curveDirection=direction, shotFoot=foot, coordinates=coordinates)
 
 
 def finalize_representative(analysis, record, recording, points, payload):
@@ -361,7 +373,10 @@ def finalize_representative(analysis, record, recording, points, payload):
     if payload.trajectory not in proposal["trajectoryCandidates"]:
         raise BackendError("최다 선택된 궤적 중 하나를 선택하세요.", 422, "goalx_invalid_representative_trajectory")
     if payload.trajectory != "low" and payload.curveDirection not in proposal["curveDirectionCandidates"][payload.trajectory]:
-        raise BackendError("최다 선택된 좌우 방향 중 하나를 선택하세요.", 422, "goalx_invalid_representative_direction")
+        raise BackendError("최다 선택된 좌·중앙·우 방향 중 하나를 선택하세요.", 422, "goalx_invalid_representative_direction")
+    foot = None if proposal.get("shotType") == "H" else payload.shotFoot or "R"
+    if proposal.get("shotFootCandidates") and foot not in proposal["shotFootCandidates"]:
+        raise BackendError("최다 선택된 사용 발 중 하나를 선택하세요.", 422, "goalx_invalid_representative_foot")
     estimation = None
     manual = bool(analysis.get("manualGoal"))
     if payload.coordinates or not manual:
@@ -371,14 +386,14 @@ def finalize_representative(analysis, record, recording, points, payload):
         if manual:
             value = EstimatedShotInput.model_validate({**payload.coordinates.model_dump(),
                 "goalX": automatic_goal_x(record, recording, payload.coordinates.posX), "timeToGoal": proposal["timeToGoal"],
-                "curveDirection": payload.curveDirection, **context,
+                "curveDirection": payload.curveDirection, "shotFoot": foot, **context,
             })
         else:  # Submitted coordinates are ignored: the approval always uses RAW.
             value = raw_shot_input(record, recording, context,
-                                   {"timeToGoal": proposal["timeToGoal"], "curveDirection": payload.curveDirection})
+                                   {"timeToGoal": proposal["timeToGoal"], "curveDirection": payload.curveDirection, "shotFoot": foot})
         estimation = estimate_shot(value, payload.trajectory) if value else None
     rating = goal_rating({**analysis, "representative": {"estimatedShot": estimation}})
-    return {**proposal, **rating, "trajectory": payload.trajectory, "curveDirection": payload.curveDirection, "estimatedShot": estimation,
+    return {**proposal, **rating, "trajectory": payload.trajectory, "curveDirection": payload.curveDirection, "shotFoot": foot, "estimatedShot": estimation,
             "coordinates": {key: estimation["input"][key] for key in RAW_COORDINATE_FIELDS} if estimation else None,
             "schemaVersion": 2}
 
@@ -392,16 +407,19 @@ class Grades(BaseModel):
 
 class EvaluationInput(Grades):
     estimatedShot: EstimatedShotInput | None = None
-    curveDirection: Literal["left", "right"] | None = None
+    curveDirection: Literal["left", "center", "right"] | None = None
+    shotFoot: Literal["L", "R"] | None = "R"
 
     @model_validator(mode="after")
     def required_curve_direction(self):
         if self.trajectory != "low" and self.curveDirection is None:
-            raise ValueError("딥 커브·커브는 좌우 방향을 선택해야 합니다.")
+            raise ValueError("딥 커브·커브는 좌·중앙·우 방향을 선택해야 합니다.")
         if self.trajectory == "low":
             self.curveDirection = None
         if self.estimatedShot:
-            self.estimatedShot = self.estimatedShot.model_copy(update={"curveDirection": self.curveDirection})
+            foot = None if self.estimatedShot.shotType == "H" else self.shotFoot or "R"
+            self.shotFoot = foot
+            self.estimatedShot = self.estimatedShot.model_copy(update={"curveDirection": self.curveDirection, "shotFoot": foot})
         return self
 
 
@@ -636,7 +654,10 @@ def capture_goalx_delivery(source, scope):
                 'analystScore': rating['analystScore'], 'analystCategoryScores': rating['analystCategoryScores'],
                 'metrics': {**rating['ratingMetrics'], **geometry}, 'trajectory': trajectory,
                 'goalPoint': shot.get('goalPoint'), 'goalX': (shot.get('input') or {}).get('goalX'),
-                'renderInput': shot.get('input'), 'trajectoryType': representative.get('trajectory'),
+                'renderInput': {**(shot.get('input') or {}), 'shotFoot': None if metadata['shotType'] == 'H' else
+                                representative.get('shotFoot') or (shot.get('input') or {}).get('shotFoot') or 'R'},
+                'shotFoot': None if metadata['shotType'] == 'H' else representative.get('shotFoot') or (shot.get('input') or {}).get('shotFoot') or 'R',
+                'trajectoryType': representative.get('trajectory'),
                 'flightTime': (shot.get('input') or {}).get('timeToGoal'),
                 'trajectorySource': 'did_estimated', 'modelVersion': shot.get('modelVersion'),
                 'sourceVersion': representative['sourceVersion'], 'approvedAt': encode(representative.get('approvedAt')),
@@ -999,6 +1020,8 @@ class GoalAnalysis:
             "myGrades": (evaluations.get(uid) or {}).get("grades"),
             "myEstimatedShot": (evaluations.get(uid) or {}).get("estimatedShot"),
             "myCurveDirection": (evaluations.get(uid) or {}).get("curveDirection"),
+            "myShotFoot": (evaluations.get(uid) or {}).get("shotFoot") or
+                          (((evaluations.get(uid) or {}).get("estimatedShot") or {}).get("input") or {}).get("shotFoot") or "R",
             "evaluationCount": evaluation_count,
             "evaluators": [
                 {"id": entry.get("analystUid") or key, "name": entry.get("analystName") or key}
@@ -1206,6 +1229,7 @@ class GoalAnalysis:
             "evaluations": {uid: {"analystUid": uid, "analystName": name,
                                   "grades": grades.model_dump(include=set(Grades.model_fields)),
                                   "estimatedShot": estimation, "curveDirection": getattr(grades, "curveDirection", None),
+                                  "shotFoot": None if record.get("act") == "H" else getattr(grades, "shotFoot", None) or "R",
                                   "updatedAt": firestore.SERVER_TIMESTAMP}},
         }, merge=True)
         batch.commit(timeout=15)

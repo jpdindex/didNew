@@ -39,6 +39,7 @@ interface Room {
   clockOffset: number
   lastEditAt: number
   pendingInputs: Map<string, { commandId: string; value: any }>
+  deletedInputs: Map<string, number>
 }
 const rooms = new Map<string, Room>()
 const store = new LiveCommandStore()
@@ -195,7 +196,7 @@ export function useLiveRoom() {
       let reading: Promise<any> | undefined
       room = {
         status: reactive({ connection: 'connecting', phase: 'loading', revision: 0, roomEpoch: 0, savedCommandId: null, pending: 0, error: '', participants: {} }),
-        running: false, initialized: false, needsRecovery: false, confirmedRecords: new Map(), recordVersions: new Map(), snapshotRevision: 0, acknowledgedTargets: new Map(), inputs: new Map(), inputVersions: new Map(), clockOffset: 0, lastEditAt: 0, pendingInputs: new Map(), completed: new Set(), cancelled: new Set(), enqueue: Promise.resolve(), listeners: new Set(), waiters: new Map(), idle: new Set(),
+        running: false, initialized: false, needsRecovery: false, confirmedRecords: new Map(), recordVersions: new Map(), snapshotRevision: 0, acknowledgedTargets: new Map(), inputs: new Map(), inputVersions: new Map(), clockOffset: 0, lastEditAt: 0, pendingInputs: new Map(), deletedInputs: new Map(), completed: new Set(), cancelled: new Set(), enqueue: Promise.resolve(), listeners: new Set(), waiters: new Map(), idle: new Set(),
         read: () => {
           if (!reading) reading = request<any>(`/api/v1/match-input/drafts/${encodeURIComponent(gmId)}/${side}`, {
             expectedUid: uid, signal: AbortSignal.timeout(10_000),
@@ -278,6 +279,70 @@ export function useLiveRoom() {
       while (true) {
         await room.enqueue
         commands = await store.list(key)
+        // Only rewrite commands that have never been sent. Attempted requests
+        // keep their original digest/ID and finish before the queued deletion.
+        const deletions = new Map<string, Set<string>>()
+        const groups = new Map<string, string>()
+        for (const [target, epoch] of room.deletedInputs) {
+          const group = `0:${epoch}`
+          if (!deletions.has(group)) deletions.set(group, new Set())
+          deletions.get(group)!.add(target)
+        }
+        let segment = 0
+        for (const item of commands) {
+          if (item.kind === 'finalize' || item.kind === 'restore') segment++
+          const group = `${segment}:${Number(item.request.roomEpoch ?? room.status.roomEpoch)}`
+          groups.set(item.commandId, group)
+          if (!['draft', 'setup'].includes(item.kind)) continue
+          if (!deletions.has(group)) deletions.set(group, new Set())
+          for (const [prefix, field] of [['record', 'deletedRecordIds'], ['card', 'deletedCardIds'], ['sub', 'deletedSubIds']]) {
+            for (const id of item.request[field!] || []) deletions.get(group)!.add(`${prefix}:${id}`)
+          }
+        }
+        const retained: LiveCommand[] = []
+        for (const item of commands) {
+          const deleted = deletions.get(groups.get(item.commandId)!)
+          if (item.attempted || !['draft', 'setup'].includes(item.kind) || !deleted?.size) {
+            retained.push(item); continue
+          }
+          const discarded: Record<string, string[]> = {}
+          for (const [prefix, field, notification] of [['record', 'records', 'discardedRecordIds'], ['card', 'cards', 'discardedCardIds'], ['sub', 'subs', 'discardedSubIds']]) {
+            // A full setup's lineup is already swapped. Keep its history for
+            // baseline reconstruction; the server still rejects tombstoned IDs.
+            if (prefix === 'sub' && (item.kind !== 'setup' || item.request.syncScope !== 'substitutions')) continue
+            if (prefix !== 'sub' && item.kind !== 'draft') continue
+            const source = prefix === 'sub' ? item.request.clientState : item.request.payload
+            const rows = source?.[field!]
+            if (!Array.isArray(rows)) continue
+            const removed = rows.filter((row: any) => deleted.has(`${prefix}:${row.id}`)).map((row: any) => row.id)
+            if (!removed.length) continue
+            discarded[notification!] = removed
+            source[field!] = rows.filter((row: any) => !deleted.has(`${prefix}:${row.id}`))
+            for (const id of removed) {
+              const target = `${prefix}:${id}`
+              if (item.request.edit?.before) delete item.request.edit.before[target]
+              if (room.pendingInputs.get(target)?.commandId === item.commandId) room.pendingInputs.delete(target)
+            }
+          }
+          if (!Object.keys(discarded).length) { retained.push(item); continue }
+          if (discarded.discardedRecordIds) item.request.clearedRecordPlayerIds = (item.request.clearedRecordPlayerIds || []).filter((id: string) => !deleted.has(`record:${id}`))
+          const scope = item.request.syncScope
+          const empty = (scope === 'records' && !item.request.payload?.records?.length && !item.request.deletedRecordIds?.length)
+            || (scope === 'cards' && !item.request.payload?.cards?.length && !item.request.deletedCardIds?.length)
+            || (scope === 'substitutions' && !item.request.clientState?.subs?.length && !item.request.deletedSubIds?.length)
+          if (empty) {
+            await store.remove(item.order!)
+            room.waiters.get(item.commandId)?.(false)
+            if (!room.waiters.has(item.commandId)) room.cancelled.add(item.commandId)
+            room.waiters.delete(item.commandId)
+          } else {
+            await store.update(item)
+            retained.push(item)
+          }
+          notifyRoom(room, discarded)
+        }
+        commands = retained
+        room.status.pending = commands.length
         const selected = selectCommands(commands)
         const command = selected[0] || commands[0]
         if (!command) break
@@ -582,12 +647,24 @@ export function useLiveRoom() {
     room.needsRecovery = false
     if (room.status.phase === 'loading' && !room.status.pending) room.status.phase = 'saved'
     if (response.payload) {
-      room.confirmedRecords = new Map(response.payload.records.map((record: any) => [record.id, fingerprint(record)]))
+      for (const [prefix, ids] of [['record', response.deletedRecordIds], ['card', response.deletedCardIds], ['sub', response.inputSetup?.deletedSubIds]] as const) {
+        for (const id of ids || []) {
+          const target = `${prefix}:${id}`
+          room.deletedInputs.set(target, epoch)
+          room.pendingInputs.delete(target)
+        }
+      }
+      room.confirmedRecords = new Map(response.payload.records
+        .filter((record: any) => room.deletedInputs.get(`record:${record.id}`) !== epoch)
+        .map((record: any) => [record.id, fingerprint(record)]))
       room.snapshotRevision = Number(response.revision || 0)
       room.recordVersions.clear()
       room.inputs.clear(); room.inputVersions.clear()
       for (const [prefix, rows] of [['record', response.payload.records], ['card', response.payload.cards], ['sub', response.inputSetup?.subs]] as const) {
-        for (const row of rows || []) room.inputs.set(`${prefix}:${row.id}`, row)
+        for (const row of rows || []) {
+          if (room.deletedInputs.get(`${prefix}:${row.id}`) === epoch) continue
+          room.inputs.set(`${prefix}:${row.id}`, row)
+        }
       }
       room.inputs.set('state', response.sharedState || { ...response.clientState, halfStatus: response.payload.status, homeScore: response.payload.homeScore, awayScore: response.payload.awayScore })
       if (response.inputSetup) room.inputs.set('setup', response.inputSetup)
@@ -596,20 +673,26 @@ export function useLiveRoom() {
 
   function rememberDelta(room: Room, event: any) {
     const revision = Number(event.revision || 0)
+    const epoch = Number(event.roomEpoch ?? room.status.roomEpoch)
     for (const [prefix, rows, deleted] of [['record', event.records, event.deletedRecordIds], ['card', event.cards, event.deletedCardIds], ['sub', event.subs, event.deletedSubIds]] as const) {
       for (const row of rows || []) {
+        if (room.deletedInputs.get(`${prefix}:${row.id}`) === epoch) continue
         const key = `${prefix}:${row.id}`
         if (revision > Math.max(room.snapshotRevision, room.inputVersions.get(key) || 0)) { room.inputs.set(key, row); room.inputVersions.set(key, revision) }
       }
       for (const id of deleted || []) {
         const key = `${prefix}:${id}`
-        if (revision > Math.max(room.snapshotRevision, room.inputVersions.get(key) || 0)) { room.inputs.delete(key); room.inputVersions.set(key, revision) }
+        if (revision > Math.max(room.snapshotRevision, room.inputVersions.get(key) || 0)) {
+          room.inputs.delete(key); room.inputVersions.set(key, revision)
+          room.deletedInputs.set(key, epoch); room.pendingInputs.delete(key)
+        }
       }
     }
     for (const [key, value] of [['state', event.sharedState], ['setup', event.setup]] as const) {
       if (value && revision > Math.max(room.snapshotRevision, room.inputVersions.get(key) || 0)) { room.inputs.set(key, value); room.inputVersions.set(key, revision) }
     }
     for (const record of event.records || []) {
+      if (room.deletedInputs.get(`record:${record.id}`) === epoch) continue
       if (revision <= Math.max(room.snapshotRevision, room.recordVersions.get(record.id) || 0)) continue
       room.recordVersions.set(record.id, revision); room.confirmedRecords.set(record.id, fingerprint(record))
     }

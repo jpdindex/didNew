@@ -1029,14 +1029,75 @@ def test_late_delete_or_edit_does_not_remove_or_resurrect_newer_record(data):
     assert data.get_input_draft('m', 'H')['payload']['records'] == []
 
 
-def test_late_edit_does_not_overwrite_a_newer_explicit_recreation(data):
+@pytest.mark.parametrize('at', [200, 300, 400, 10000])
+def test_deleted_act_is_not_restored_by_any_ordinary_save(data, at):
     original = record()
     live.execute_command(data, 'm', 'H', 'draft', command('create', [original], scope='records', edit=edit(100)), 'p')
     live.execute_command(data, 'm', 'H', 'draft', command('delete', scope='records', deletedRecordIds=['r'], edit=edit(300)), 'p')
-    live.execute_command(data, 'm', 'H', 'draft', command('recreate', [record(player='new')], scope='records',
-        edit=edit(500, before={'record:r': original})), 'p')
+    receipt = live.execute_command(data, 'm', 'H', 'draft', command('echo', [original], scope='records',
+        edit=edit(at, before={'record:r': original})), 'a')
+    assert receipt['event']['deletedRecordIds'] == ['r']
+    assert data.get_input_draft('m', 'H')['payload']['records'] == []
+    assert data.db.documents['inputDrafts/m_H/records/r']['deleted'] is True
+
+
+def test_new_act_id_remains_editable_after_deleting_a_previous_act(data):
+    original = record()
+    live.execute_command(data, 'm', 'H', 'draft', command('create', [original], scope='records', edit=edit(100)), 'p')
+    live.execute_command(data, 'm', 'H', 'draft', command('delete', scope='records', deletedRecordIds=['r'], edit=edit(300)), 'p')
+    live.execute_command(data, 'm', 'H', 'draft', command('new-act', [record('replacement', player='new')], scope='records',
+        edit=edit(500)), 'p')
     receipt = live.execute_command(data, 'm', 'H', 'draft', command('late', [record(player='late')], scope='records', edit=edit(400)), 'a')
-    assert receipt['event']['records'][0]['playerId'] == 'new'
+    assert receipt['event']['deletedRecordIds'] == ['r']
+    assert data.get_input_draft('m', 'H')['payload']['records'][0]['playerId'] == 'new'
+
+
+def test_snapshot_explicitly_reports_deleted_acts_for_reconnect(data):
+    from backend.api.api_match_input import _draft_response
+    live.execute_command(data, 'm', 'H', 'draft', command('create', [record()], scope='records'), 'p')
+    live.execute_command(data, 'm', 'H', 'draft', command('delete', scope='records', deletedRecordIds=['r']), 'p')
+    response = _draft_response(data.get_input_draft('m', 'H'))
+    assert response.payload.records == []
+    assert response.deletedRecordIds == ['r']
+
+
+@pytest.mark.parametrize('kind', ['cards', 'substitutions'])
+def test_deleted_card_or_substitution_is_not_restored_by_a_newer_save(data, kind):
+    row = ({'id': 'event', 'half': 'H2', 'halfSeconds': 1, 'playerId': 'one', 'card': 'Y'}
+           if kind == 'cards' else {'id': 'event', 'half': 'H2', 'seconds': 1, 'outPlayer': 'one', 'inPlayer': 'two'})
+    def request(key, rows, at, deleted=False):
+        if kind == 'cards':
+            return command(key, scope='cards', cards=rows, deletedCardIds=['event'] if deleted else [], edit=edit(at))
+        return InputSetupWriteRequest(commandId=key, baseRevision=0, roomEpoch=0, payload=payload(),
+            clientState={'subs': rows}, syncScope='substitutions', deletedSubIds=['event'] if deleted else [], edit=edit(at))
+    command_kind = 'draft' if kind == 'cards' else 'setup'
+    live.execute_command(data, 'm', 'H', command_kind, request('create', [row], 100), 'p')
+    live.execute_command(data, 'm', 'H', command_kind, request('delete', [], 200, True), 'p')
+    result = live.execute_command(data, 'm', 'H', command_kind, request('echo', [row], 300), 'a')
+    field = 'deletedCardIds' if kind == 'cards' else 'deletedSubIds'
+    assert result['event'][field] == ['event']
+    assert data.db.documents[f'inputDrafts/m_H/{kind}/event']['deleted'] is True
+    draft = data.get_input_draft('m', 'H')
+    if kind == 'cards':
+        from backend.api.api_match_input import _draft_response
+        assert _draft_response(draft).deletedCardIds == ['event']
+        assert draft['payload']['cards'] == []
+    else:
+        root = data._input_setup_reference('m', 'H')
+        setup = data._with_input_setup_subs(root, data._normalise_input_setup(root.get().to_dict()['setup']))
+        assert setup['subs'] == []
+        assert setup['deletedSubIds'] == ['event']
+
+
+def test_batch_delete_cannot_be_undone_by_a_following_stale_save(data):
+    live.execute_command(data, 'm', 'H', 'draft', command('create', [record()], scope='records', edit=edit(100)), 'p')
+    result = live.execute_batch(data, 'm', 'H', [
+        ('draft', command('delete', scope='records', deletedRecordIds=['r'], edit=edit(200))),
+        ('draft', command('echo', [record()], scope='records', edit=edit(300))),
+        ('draft', command('other', [record('other')], scope='records', edit=edit(400))),
+    ], 'p')
+    assert all(item['status'] == 'ack' for item in result['results'])
+    assert [row['id'] for row in data.get_input_draft('m', 'H')['payload']['records']] == ['other']
 
 
 def test_full_setup_keeps_substitution_out_of_baseline_and_delete_restores_starter(data):
@@ -1062,6 +1123,13 @@ def test_full_setup_keeps_substitution_out_of_baseline_and_delete_restores_start
     live.execute_command(data, 'm', 'H', 'setup', InputSetupWriteRequest(
         commandId='input-delete', baseRevision=2, roomEpoch=0, payload=initial,
         clientState={'subs': []}, deletedSubIds=[sub['id']], syncScope='substitutions'), 'p')
+    assert setup()['subs'] == []
+    assert {row['playerId']: row['slot'] for row in setup()['lineup']} == {'starter': 'o0', 'bench': 'b0'}
+    # A stale lobby's full configuration still needs its history to reconstruct
+    # the baseline, but must never recreate the deleted substitution itself.
+    live.execute_command(data, 'm', 'H', 'setup', InputSetupWriteRequest(
+        commandId='stale-lobby-submit', baseRevision=3, roomEpoch=0, payload=applied,
+        clientState={'subs': [sub]}), 'p')
     assert setup()['subs'] == []
     assert {row['playerId']: row['slot'] for row in setup()['lineup']} == {'starter': 'o0', 'bench': 'b0'}
 

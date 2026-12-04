@@ -1,5 +1,18 @@
 # DID → AIfootballX 데이터 매핑
 
+## GOALX 사용 발·중앙 궤적 — 2026-12-04
+
+RAW act가 S 또는 R이면 궤적 아래에서 사용 발 L(왼발)/R(오른발)을 선택한다.
+H는 머리로 자동 처리하고 발 선택을 표시하지 않으며 전송 shotFoot는 null이다.
+기존 평가·대표 승인·FootballX 스냅샷에서 shotFoot가 없으면 오른발 R로 해석한다.
+기존 문서의 일괄 덮어쓰기 없이 적용하며, 새 평가는 평가 및 estimatedShot.input에 값을 저장한다.
+대표 사용 발은 분석관 최다 선택값으로 제안하고 동률이면 개별 승인에서 선택한다.
+딥 커브·커브는 curveDirection으로 left/center/right를 저장한다. center는 좌우 휘어짐 없이
+기존 유형별 높이 계수의 포물선을 사용하며 딥 커브가 커브보다 높게 뜬다.
+사용 발과 방향은 대표 승인·엑셀 내보내기·FootballX 전송까지 유지한다.
+FootballX는 shotFoot를 공개 응답과 모든 GOALX 재생 화면에 연결해 디딤발·차는 발·몸 방향을 바꾼다.
+새 평가의 반영 순서는 DID 대표 승인 → GOALX 전송 → FootballX GOALX 리빌드이다.
+
 ## FootballX GoalX 콘텐츠 파이프라인 — 2026-11-25
 
 FootballX는 `server/backend/pipelines/goalx/build_goalx.py`와

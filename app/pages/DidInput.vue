@@ -2163,20 +2163,47 @@ const recentTapKey = computed(() => {
   return records.value.some(r => r.id === tap.id) ? tap.key : null
 })
 
-// Kick/Shooting 버튼은 누르는 동안엔 눌림 표시만 하고, 버튼 안에서 손을 떼야 입력한다.
-// 누른 채 버튼 밖으로 밀어서 떼면 취소된다(포인터 캡처로 밖에서 떼도 pointerup 을 받는다).
-const pressing = ref<{ key: string; pointerId: number; inside: boolean } | null>(null)
+// 입력 방식은 이 기기의 환경설정이며 경기·다른 분석관의 설정과 공유하지 않는다.
+const pressing = ref<{ key: string; pointerId: number; inside: boolean; mode: 'press' | 'release'; commit: () => void } | null>(null)
+const inputTriggerMode = ref<'press' | 'release'>(readInputTriggerMode())
 const pressingKey = computed(() => (pressing.value?.inside ? pressing.value.key : null))
+
+function readInputTriggerMode(): 'press' | 'release' {
+  try { if (typeof localStorage !== 'undefined' && localStorage.getItem('did-input-trigger-mode') === 'release') return 'release' } catch { /* default below */ }
+  return 'press'
+}
+
+function setInputTriggerMode(mode: 'press' | 'release') {
+  pressing.value = null
+  inputTriggerMode.value = mode
+  try { if (typeof localStorage !== 'undefined') localStorage.setItem('did-input-trigger-mode', mode) } catch { /* keep session preference */ }
+}
 
 function isInsideEl(e: PointerEvent) {
   const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
   return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom
 }
 
-function pressStart(key: string, e: PointerEvent) {
-  if (e.pointerType === 'mouse' && e.button !== 0) return
-  pressing.value = { key, pointerId: e.pointerId, inside: true }
+function inputFeedback(target: EventTarget | null) {
+  // Feedback must never delay or prevent the input when unsupported/blocked.
+  try { if (typeof navigator !== 'undefined') navigator.vibrate?.(12) } catch { /* optional device feedback */ }
+  try {
+    const button = target as HTMLElement | null
+    button?.animate?.([
+      { transform: 'translateY(0) scale(1)' },
+      { transform: 'translateY(3px) scale(.95)', offset: .3 },
+      { transform: 'translateY(0) scale(1)' },
+    ], { duration: 140, easing: 'ease-out' })
+  } catch { /* CSS pressed state remains available */ }
+}
+
+function pressStart(key: string, e: PointerEvent, commit: () => void) {
+  if (e.isPrimary === false || e.button !== 0 || pressing.value) return
+  e.preventDefault()
+  pressing.value = { key, pointerId: e.pointerId, inside: true, mode: inputTriggerMode.value, commit }
   try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId) } catch { /* noop */ }
+  inputFeedback(e.currentTarget)
+  if (inputTriggerMode.value === 'press') commit()
 }
 
 function pressMove(e: PointerEvent) {
@@ -2186,11 +2213,20 @@ function pressMove(e: PointerEvent) {
   if (p.inside !== inside) p.inside = inside
 }
 
-function pressEnd(key: string, e: PointerEvent, commit: () => void) {
+function pressEnd(key: string, e: PointerEvent) {
   const p = pressing.value
   if (!p || p.key !== key || p.pointerId !== e.pointerId) return
   pressing.value = null
-  if (isInsideEl(e)) commit()
+  if (p.mode === 'release' && isInsideEl(e)) p.commit()
+}
+
+function pressKeyboard(e: MouseEvent, commit: () => void) {
+  // Keyboard/assistive activation has no pointerdown; pointer-generated clicks
+  // must not duplicate the input already committed on pointerdown.
+  if (e.detail === 0 && !pressing.value) {
+    inputFeedback(e.currentTarget)
+    commit()
+  }
 }
 
 function pressCancel(e: PointerEvent) {
@@ -3044,6 +3080,12 @@ async function finishHalf() {
           </div>
           <!-- 종료/복귀 액션. 일반 입력에서는 일시정지 여부와 관계없이 두 버튼을 항상 유지한다. -->
           <div v-if="!editingId && !pendingOuterResult && !cardPlayerEditTarget && editingSubIndex === null" class="finishControls">
+            <div class="inputTriggerControl" role="group" aria-label="INPUT 입력 방식">
+              <button type="button" :class="{ selected: inputTriggerMode === 'press' }"
+                :aria-pressed="inputTriggerMode === 'press'" @click="setInputTriggerMode('press')">즉시 입력</button>
+              <button type="button" :class="{ selected: inputTriggerMode === 'release' }"
+                :aria-pressed="inputTriggerMode === 'release'" @click="setInputTriggerMode('release')">떼면 입력</button>
+            </div>
             <!-- 최종 RAW 수정은 같은 자리에서 바로 반영하고 final 상태로 되돌린다. -->
             <template v-if="isFinalCorrection">
               <button class="lobbyExitBtn" :disabled="finalCorrectionBusy" @click="exitFinalCorrection">퇴장하기</button>
@@ -3234,20 +3276,23 @@ async function finishHalf() {
               <div class="kickGrid">
                 <button v-for="a in kickActs" :key="a.k" class="actBtn kickPrimary"
                   :class="[`kick-${a.k.toLowerCase()}`, { on: activeAct === a.k, available: !!pendingPos && activeAct !== a.k, recent: recentTapKey === a.k, pressing: pressingKey === a.k }]"
-                  @pointerdown="pressStart(a.k, $event)" @pointermove="pressMove"
-                  @pointerup="pressEnd(a.k, $event, () => clickAct(a.k, false))" @pointercancel="pressCancel"
+                  @pointerdown="pressStart(a.k, $event, () => clickAct(a.k, false))" @pointermove="pressMove"
+                  @pointerup="pressEnd(a.k, $event)" @pointercancel="pressCancel" @lostpointercapture="pressCancel"
+                  @click="pressKeyboard($event, () => clickAct(a.k, false))"
                   @contextmenu.prevent><b>{{ a.k }}</b><span>{{ a.label }}</span></button>
                 <div class="stacked">
                   <button v-for="a in kickActs2" :key="a.k" class="actBtn small"
                     :class="{ on: activeAct === a.k, available: !!pendingPos && activeAct !== a.k, recent: recentTapKey === a.k, pressing: pressingKey === a.k }"
-                    @pointerdown="pressStart(a.k, $event)" @pointermove="pressMove"
-                    @pointerup="pressEnd(a.k, $event, () => clickAct(a.k, false))" @pointercancel="pressCancel"
+                    @pointerdown="pressStart(a.k, $event, () => clickAct(a.k, false))" @pointermove="pressMove"
+                    @pointerup="pressEnd(a.k, $event)" @pointercancel="pressCancel" @lostpointercapture="pressCancel"
+                    @click="pressKeyboard($event, () => clickAct(a.k, false))"
                     @contextmenu.prevent><b>{{ a.k }}</b><span>{{ a.label }}</span></button>
                 </div>
                 <button v-for="a in kickResultActs" :key="a.k" class="actBtn kickResult"
                   :class="[`kick-${a.k.toLowerCase()}`, { on: activeResult === a.k, recent: recentTapKey === a.k, pressing: pressingKey === a.k }]"
-                  @pointerdown="pressStart(a.k, $event)" @pointermove="pressMove"
-                  @pointerup="pressEnd(a.k, $event, () => clickResult(a.k as 'X' | 'B'))" @pointercancel="pressCancel"
+                  @pointerdown="pressStart(a.k, $event, () => clickResult(a.k as 'X' | 'B'))" @pointermove="pressMove"
+                  @pointerup="pressEnd(a.k, $event)" @pointercancel="pressCancel" @lostpointercapture="pressCancel"
+                  @click="pressKeyboard($event, () => clickResult(a.k as 'X' | 'B'))"
                   @contextmenu.prevent><b>{{ a.k }}</b><span class="divider">|</span><span>{{ a.label
                   }}</span></button>
               </div>
@@ -3258,8 +3303,9 @@ async function finishHalf() {
               <div class="shootGrid">
                 <button v-for="a in shootActs" :key="a.k" class="actBtn"
                   :class="{ on: activeAct === a.k, available: !!pendingPos && activeAct !== a.k, recent: recentTapKey === a.k, pressing: pressingKey === a.k }"
-                  @pointerdown="pressStart(a.k, $event)" @pointermove="pressMove"
-                  @pointerup="pressEnd(a.k, $event, () => commitShootAct(a.k))" @pointercancel="pressCancel"
+                  @pointerdown="pressStart(a.k, $event, () => commitShootAct(a.k))" @pointermove="pressMove"
+                  @pointerup="pressEnd(a.k, $event)" @pointercancel="pressCancel" @lostpointercapture="pressCancel"
+                  @click="pressKeyboard($event, () => commitShootAct(a.k))"
                   @contextmenu.prevent><b>{{ a.k }}</b><span>{{ a.label }}</span></button>
               </div>
 
@@ -5096,6 +5142,36 @@ button {
   z-index: 4
 }
 
+.inputTriggerControl {
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  margin-right: 4px;
+  border: 1px solid #42535c;
+  border-radius: 6px;
+  background: #111a20
+}
+
+.inputTriggerControl button {
+  min-height: 30px;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: transparent;
+  color: #a8b5bd;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation
+}
+
+.inputTriggerControl button.selected {
+  border-color: #5eead4;
+  background: #14534d;
+  color: #ccfbf1
+}
+
 .finishBtn,
 .lobbyExitBtn {
   height: 40px;
@@ -5464,7 +5540,7 @@ section.right h1 {
   color: rgba(255, 255, 255, .45);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .06), inset 0 -2px 0 rgba(0, 0, 0, .18);
   cursor: pointer;
-  touch-action: manipulation;
+  touch-action: none;
   -webkit-tap-highlight-color: transparent;
   user-select: none;
   -webkit-user-select: none
@@ -5629,12 +5705,14 @@ section.right h1 {
   }
 }
 
-/* 누르고 있는 중(아직 입력 전) — 떼면 입력된다. 위 모든 상태보다 우선 보이도록 맨 뒤에 둔다. */
+/* 입력 방식과 무관하게 누르는 동안 깊게 들어간 키 모양을 유지한다. */
 .actBtn.actBtn.pressing:not(:disabled) {
-  background: rgba(240, 180, 41, .35);
+  transform: translateY(3px) scale(.95);
+  background: linear-gradient(180deg, #805414, #b77d20);
   border-color: #f0b429;
   color: #fff;
-  box-shadow: inset 0 3px 6px rgba(0, 0, 0, .35)
+  box-shadow: inset 0 5px 10px rgba(0, 0, 0, .65), inset 0 -1px 0 rgba(255, 255, 255, .15);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, .4)
 }
 
 .actBtn.pressing .divider {

@@ -211,6 +211,8 @@ class InputSetupWriteRequest(BaseModel):
 
 
 class DraftResponse(BaseModel):
+    deletedRecordIds: list[str] = Field(default_factory=list)
+    deletedCardIds: list[str] = Field(default_factory=list)
     serverTimeMs: int = Field(default_factory=lambda: int(utc_now().timestamp() * 1000))
     status: str
     gmId: str
@@ -725,6 +727,8 @@ def _draft_response(document: dict[str, Any], input_setup: dict[str, Any] | None
         sharedState=document.get("sharedState") or {},
         revision=int(document.get("revision") or 0),
         roomEpoch=int(document.get('roomEpoch') or 0),
+        deletedRecordIds=document.get('_deletedRecordIds') or [],
+        deletedCardIds=document.get('_deletedCardIds') or [],
         updatedAt=updated_at.isoformat() if updated_at else None,
         inputSetup=document.get('_liveSetup', input_setup),
         participantCount=len(participants) if isinstance(participants := document.get("participants"), dict) else 0,

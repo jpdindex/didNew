@@ -141,6 +141,8 @@ export interface DraftResponse {
   sharedState?: Partial<MatchState>
   revision: number
   roomEpoch?: number
+  deletedRecordIds?: string[]
+  deletedCardIds?: string[]
   participantCount?: number
   inputSetup?: {
     formationKey: string
@@ -148,6 +150,7 @@ export interface DraftResponse {
     lineup: Array<Record<string, unknown>>
     lineupIsBaseline?: boolean
     subs: Array<{ id: string; half: 'H1' | 'H2'; seconds: number; outPlayer: string; inPlayer: string }>
+    deletedSubIds?: string[]
     inputMode: '분석' | '실시간'
     revision: number
     forceApply?: boolean
@@ -211,6 +214,8 @@ export function useMatchCollaboration() {
   let confirmedRecordFingerprints = new Map<string, string>()
   let pendingRecordFingerprints = new Map<string, string>()
   let pendingDeletedRecordIds = new Set<string>()
+  const confirmedDeletedRecordIds = new Set<string>()
+  let recordEpoch = 0
   let recordCommands = new Map<string, string>()
   let deletedRecordCommands = new Map<string, string>()
   // Cards and substitutions are independent shared events. Never use a
@@ -220,11 +225,13 @@ export function useMatchCollaboration() {
   let confirmedCardFingerprints = new Map<string, string>()
   let pendingCardFingerprints = new Map<string, string>()
   let pendingDeletedCardIds = new Set<string>()
+  const confirmedDeletedCardIds = new Set<string>()
   let cardCommands = new Map<string, string>()
   let deletedCardCommands = new Map<string, string>()
   let confirmedSubFingerprints = new Map<string, string>()
   let pendingSubFingerprints = new Map<string, string>()
   let pendingDeletedSubIds = new Set<string>()
+  const confirmedDeletedSubIds = new Set<string>()
   let subCommands = new Map<string, string>()
   let deletedSubCommands = new Map<string, string>()
   let confirmedSetupFingerprint = ''
@@ -233,6 +240,7 @@ export function useMatchCollaboration() {
 
   function markPendingRecords(records: DidRecord[]) {
     for (const record of records) {
+      if (confirmedDeletedRecordIds.has(record.id) || pendingDeletedRecordIds.has(record.id)) continue
       const fingerprint = recordFingerprint(record)
       if (confirmedRecordFingerprints.get(record.id) !== fingerprint) {
         if (pendingRecordFingerprints.get(record.id) !== fingerprint) recordCommands.delete(record.id)
@@ -253,9 +261,10 @@ export function useMatchCollaboration() {
   }
 
   function mergeRemoteRecords(remoteRecords: DidRecord[], localRecords: DidRecord[]): DidRecord[] {
-    const merged = new Map(remoteRecords.map(record => [record.id, record]))
+    const merged = new Map(remoteRecords.filter(record => !confirmedDeletedRecordIds.has(record.id)).map(record => [record.id, record]))
     for (const recordId of pendingDeletedRecordIds) merged.delete(recordId)
     for (const record of localRecords) {
+      if (confirmedDeletedRecordIds.has(record.id) || pendingDeletedRecordIds.has(record.id)) continue
       const pendingFingerprint = pendingRecordFingerprints.get(record.id)
       if (pendingFingerprint !== recordFingerprint(record)) continue
       merged.set(record.id, record)
@@ -323,6 +332,10 @@ export function useMatchCollaboration() {
     confirmedRecordFingerprints = new Map()
     pendingRecordFingerprints = new Map()
     pendingDeletedRecordIds = new Set()
+    confirmedDeletedRecordIds.clear()
+    confirmedDeletedCardIds.clear()
+    confirmedDeletedSubIds.clear()
+    recordEpoch = 0
     recordCommands.clear()
     deletedRecordCommands.clear()
     confirmedCardFingerprints = new Map()
@@ -439,9 +452,10 @@ export function useMatchCollaboration() {
 
     const applyCards = (cards: CardRecord[]) => {
       observeServerCards(cards)
-      const merged = new Map(cards.map(card => [card.id, card]))
+      const merged = new Map(cards.filter(card => !confirmedDeletedCardIds.has(card.id)).map(card => [card.id, card]))
       for (const id of pendingDeletedCardIds) merged.delete(id)
       for (const card of game.cards) {
+        if (confirmedDeletedCardIds.has(card.id) || pendingDeletedCardIds.has(card.id)) continue
         if (pendingCardFingerprints.get(card.id) === cardFingerprint(card)) merged.set(card.id, card)
       }
       handlers.applyCards?.(sortCards([...merged.values()]))
@@ -452,6 +466,11 @@ export function useMatchCollaboration() {
       // no stale/corrupt payload can ever cross a browser session boundary.
       if (response.gmId !== gmId || response.side !== side || response.payload.gmId !== gmId || response.payload.side !== side) return
       if (response.status !== 'ok' || stopped || response.revision < latestRevision) return
+      const epoch = Number(response.roomEpoch || 0)
+      if (epoch !== recordEpoch) {
+        confirmedDeletedRecordIds.clear(); confirmedDeletedCardIds.clear(); confirmedDeletedSubIds.clear()
+        recordEpoch = epoch
+      }
       latestRevision = response.revision
       void liveRoom.seed(gmId, side, response)
       snapshotRevision = response.revision
@@ -469,6 +488,18 @@ export function useMatchCollaboration() {
           subs: setup?.subs || [], revision: setup?.revision ?? latestSetupRevision, forceApply: true })
       }
       const records = sortRecords(response.payload.records.map(recordFromPayload))
+      // Absence alone may be an older/incomplete echo. Only explicit server
+      // tombstones can discard a local edit that has not been acknowledged.
+      for (const id of response.deletedRecordIds || []) {
+        confirmedDeletedRecordIds.add(id)
+        pendingRecordFingerprints.delete(id); recordCommands.delete(id)
+        confirmedRecordFingerprints.delete(id)
+      }
+      for (const id of response.deletedCardIds || []) {
+        confirmedDeletedCardIds.add(id)
+        pendingCardFingerprints.delete(id); cardCommands.delete(id)
+        confirmedCardFingerprints.delete(id)
+      }
       serverRecords = new Map(records.map(record => [record.id, record]))
       serverCards = new Map(cardsFromPayload(response.payload.cards).map(card => [card.id, card]))
       observeServerRecords(records)
@@ -482,6 +513,11 @@ export function useMatchCollaboration() {
       const revision = Number(setup.revision || 0)
       const fingerprint = setupFingerprint(setup)
       if (revision < latestSetupRevision) return
+      for (const id of setup.deletedSubIds || []) {
+        confirmedDeletedSubIds.add(id)
+        pendingSubFingerprints.delete(id); subCommands.delete(id)
+        confirmedSubFingerprints.delete(id)
+      }
       // A local formation/lineup snapshot is already visible and
       // on its way to Firestore. Older poll/socket echoes must not replace it
       // with the previous lineup while the ACK is still in flight.
@@ -493,9 +529,10 @@ export function useMatchCollaboration() {
       for (const [id, fingerprint] of server) {
         if (pendingSubFingerprints.get(id) !== fingerprint) confirmedSubFingerprints.set(id, fingerprint)
       }
-      const merged = new Map(setup.subs.map(sub => [sub.id, sub]))
+      const merged = new Map(setup.subs.filter(sub => !confirmedDeletedSubIds.has(sub.id)).map(sub => [sub.id, sub]))
       for (const id of pendingDeletedSubIds) merged.delete(id)
       for (const sub of game.subs) {
+        if (confirmedDeletedSubIds.has(sub.id) || pendingDeletedSubIds.has(sub.id)) continue
         if (pendingSubFingerprints.get(sub.id) === subFingerprint(sub)) merged.set(sub.id, sub)
       }
       handlers.applySetup?.({ ...setup, subs: sortSubs([...merged.values()]) })
@@ -513,12 +550,16 @@ export function useMatchCollaboration() {
       let recordsChanged = false
       for (const raw of event.records || []) {
         const record = recordFromPayload(raw)
+        if (confirmedDeletedRecordIds.has(record.id)) continue
         if (revision <= Math.max(snapshotRevision, recordVersions.get(record.id) || 0)) continue
         recordVersions.set(record.id, revision); serverRecords.set(record.id, record); recordsChanged = true
       }
       for (const id of event.deletedRecordIds || []) {
         if (revision <= Math.max(snapshotRevision, recordVersions.get(id) || 0)) continue
         recordVersions.set(id, revision); serverRecords.delete(id); recordsChanged = true
+        confirmedDeletedRecordIds.add(id)
+        pendingRecordFingerprints.delete(id); recordCommands.delete(id)
+        confirmedRecordFingerprints.delete(id)
       }
       if (recordsChanged || (force && (event.records || event.deletedRecordIds))) {
         const records = sortRecords([...serverRecords.values()])
@@ -527,12 +568,16 @@ export function useMatchCollaboration() {
       }
       let cardsChanged = false
       for (const card of cardsFromPayload(event.cards || [])) {
+        if (confirmedDeletedCardIds.has(card.id)) continue
         if (revision <= Math.max(snapshotRevision, cardVersions.get(card.id) || 0)) continue
         cardVersions.set(card.id, revision); serverCards.set(card.id, card); cardsChanged = true
       }
       for (const id of event.deletedCardIds || []) {
         if (revision <= Math.max(snapshotRevision, cardVersions.get(id) || 0)) continue
         cardVersions.set(id, revision); serverCards.delete(id); cardsChanged = true
+        confirmedDeletedCardIds.add(id)
+        pendingCardFingerprints.delete(id); cardCommands.delete(id)
+        confirmedCardFingerprints.delete(id)
       }
       if (cardsChanged || (force && (event.cards || event.deletedCardIds))) applyCards([...serverCards.values()])
       if (event.sharedState && revision >= stateRevision) {
@@ -543,12 +588,16 @@ export function useMatchCollaboration() {
       if (header && (event.setup || event.subs || event.deletedSubIds)) {
         const subs = new Map((serverSetup?.subs || []).map(sub => [sub.id, sub]))
         for (const sub of event.subs || []) {
+          if (confirmedDeletedSubIds.has(sub.id)) continue
           if (revision <= Math.max(snapshotRevision, subVersions.get(sub.id) || 0)) continue
           subVersions.set(sub.id, revision); subs.set(sub.id, sub)
         }
         for (const id of event.deletedSubIds || []) {
           if (revision <= Math.max(snapshotRevision, subVersions.get(id) || 0)) continue
           subVersions.set(id, revision); subs.delete(id)
+          confirmedDeletedSubIds.add(id)
+          pendingSubFingerprints.delete(id); subCommands.delete(id)
+          confirmedSubFingerprints.delete(id)
         }
         applySetup({ ...header, subs: sortSubs([...subs.values()]), forceApply: true })
       }
@@ -726,6 +775,15 @@ export function useMatchCollaboration() {
     if (initial) applyDraftResponse(initial)
     const attached = await liveRoom.attach(gmId, side, (response) => {
       if (stopped || current !== session) return
+      for (const id of response.discardedRecordIds || []) {
+        pendingRecordFingerprints.delete(id); recordCommands.delete(id)
+      }
+      for (const id of response.discardedCardIds || []) {
+        pendingCardFingerprints.delete(id); cardCommands.delete(id)
+      }
+      for (const id of response.discardedSubIds || []) {
+        pendingSubFingerprints.delete(id); subCommands.delete(id)
+      }
       if (response.finalized) {
         handlers.applyState({ halfStatus: 'final', clockStartedAt: null })
         return
@@ -870,6 +928,7 @@ export function useMatchCollaboration() {
       : []
     if (syncScope === 'cards') {
       for (const card of game.cards) {
+        if (confirmedDeletedCardIds.has(card.id) || pendingDeletedCardIds.has(card.id)) continue
         const fingerprint = cardFingerprint(card)
         if (confirmedCardFingerprints.get(card.id) !== fingerprint) pendingCardFingerprints.set(card.id, fingerprint)
         pendingDeletedCardIds.delete(card.id)
@@ -928,9 +987,11 @@ export function useMatchCollaboration() {
     payload.cards = []
     const setupPendingFingerprint = setupFingerprintFromPayload(payload, game.subs)
     if (syncScope === 'setup' && setupPendingFingerprint !== confirmedSetupFingerprint) pendingSetupFingerprint = setupPendingFingerprint
-    const deletedSubIds = [...confirmedSubFingerprints.keys()].filter(id => !game.subs.some(sub => sub.id === id))
+    const deletedSubIds = [...new Set([...confirmedSubFingerprints.keys(), ...pendingSubFingerprints.keys(), ...pendingDeletedSubIds])]
+      .filter(id => !game.subs.some(sub => sub.id === id))
     if (syncScope === 'substitutions') {
       for (const sub of game.subs) {
+        if (confirmedDeletedSubIds.has(sub.id) || pendingDeletedSubIds.has(sub.id)) continue
         const fingerprint = subFingerprint(sub)
         if (confirmedSubFingerprints.get(sub.id) !== fingerprint) {
           if (pendingSubFingerprints.get(sub.id) !== fingerprint) subCommands.delete(sub.id)
@@ -963,6 +1024,7 @@ export function useMatchCollaboration() {
   // old card list, so two screens overwrote each other every second.
   function markLocalCards(game: MatchState) {
     for (const card of game.cards) {
+      if (confirmedDeletedCardIds.has(card.id) || pendingDeletedCardIds.has(card.id)) continue
       const fingerprint = cardFingerprint(card)
       if (confirmedCardFingerprints.get(card.id) !== fingerprint) {
         if (pendingCardFingerprints.get(card.id) !== fingerprint) cardCommands.delete(card.id)

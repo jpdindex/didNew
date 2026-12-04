@@ -21,15 +21,21 @@ test('manual stopwatch stops, permits correction, and clears when switching goal
     setInterval: callback => { ticks.set(1, callback); return 1 },
     clearInterval: id => ticks.delete(id),
   })
-  const expose = 'globalThis.controls = { resetEstimate, toggleStopwatch, estimateDraft, estimatedPreview, timerRunning, estimateInvalid, curveDirection, curveDirectionValid };'
+  const expose = 'globalThis.controls = { resetEstimate, toggleStopwatch, estimateDraft, estimatedPreview, timerRunning, estimateInvalid, curveDirection, curveDirectionValid, shotFoot };'
   const fields = source.slice(source.indexOf('const coordinateFields ='), source.indexOf('const categories:'))
   vm.runInContext(transformSync(fields + state + expose, { loader: 'ts' }).code, context)
   const c = context.controls
+  c.resetEstimate({ rawCoordinates: { shotType: 'S' }, myShotFoot: 'L' })
+  assert.equal(c.shotFoot.value, 'L')
   c.resetEstimate({ rawCoordinates: { posX: 80, posY: 50, shootPosX: 273.5, shootPosY: 300 } })
+  assert.equal(c.shotFoot.value, 'R')
   assert.equal(c.estimatedPreview.value, null)
   assert.equal(c.curveDirectionValid.value, false)
   c.curveDirection.value = 'left'
   assert.equal(c.estimatedPreview.value.averageSpeed, null)
+  c.curveDirection.value = 'center'
+  assert.ok(c.estimatedPreview.value.trajectory.every(point => point.y === 34))
+  assert.ok(c.estimatedPreview.value.trajectory[50].z > 0)
   c.toggleStopwatch()
   assert.equal(c.timerRunning.value, true)
   assert.equal(c.estimateInvalid.value, true)

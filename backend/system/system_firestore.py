@@ -1068,7 +1068,8 @@ class JpdDidData:
             for item in documents
             if isinstance((values := item.to_dict()), dict) and not values.get("deleted")
         ])
-        return {**setup, "subs": subs}
+        return {**setup, "subs": subs,
+                'deletedSubIds': [item.id for item in documents if (item.to_dict() or {}).get('deleted')]}
 
     @staticmethod
     def _lineup_before_substitutions(lineup: list[dict[str, Any]], subs: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1900,6 +1901,7 @@ class JpdDidData:
             return document
         next_payload = dict(payload)
         record_documents = list(reference.collection("records").stream(retry=None, timeout=20))
+        deleted_record_ids = [item.id for item in record_documents if (item.to_dict() or {}).get('deleted')]
         if record_documents:
             records = [
                 normalised for item in record_documents
@@ -1909,6 +1911,7 @@ class JpdDidData:
             records.sort(key=lambda item: (str(item.get("half", "H1")), int(item.get("halfSeconds", 0)), int(item.get("seq", 0))))
             next_payload["records"] = records
         card_documents = list(reference.collection("cards").stream(retry=None, timeout=20)) if include_cards else []
+        deleted_card_ids = [item.id for item in card_documents if (item.to_dict() or {}).get('deleted')]
         if card_documents:
             cards = [
                 normalised for item in card_documents
@@ -1918,7 +1921,8 @@ class JpdDidData:
             ]
             cards.sort(key=lambda item: (str(item.get("half", "H1")), int(item.get("halfSeconds", 0)), str(item.get("id"))))
             next_payload["cards"] = cards
-        return {**document, "payload": next_payload}
+        return {**document, "payload": next_payload, '_deletedRecordIds': deleted_record_ids,
+                '_deletedCardIds': deleted_card_ids}
 
     @staticmethod
     def _normalise_draft_card(card_id: str, values: dict[str, Any]) -> dict[str, Any] | None:
