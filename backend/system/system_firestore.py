@@ -28,7 +28,7 @@ from google.api_core.exceptions import AlreadyExists
 from pydantic import SecretStr, BaseModel, ConfigDict, Field, ValidationError, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
-from backend.system.system_kpi_rules import KpiRecord, calculate_kpis
+from backend.system.system_kpi_rules import KpiRecord, calculate_kpis, reviewed_records
 from backend.system.system_schema import CardDoc, MatchDoc, PathSnapshotDoc, PlayerKpi, RecordDoc, RecordingDoc, RecordingKpi, Side, TeamRatingSnapshot
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -406,7 +406,9 @@ class JpdDidData:
                 .where(filter=FieldFilter("date", "<", end))
             )
             for snapshot in query.stream(retry=None, timeout=20):
-                if snapshot.id in found:
+                # String ranges overlap across formats ("." sorts after "-"), so
+                # one range also returns other formats and other months.
+                if snapshot.id in found or not self._date_in_month((snapshot.to_dict() or {}).get("date"), year, month):
                     continue
                 found[snapshot.id] = _validate_document(
                     MatchDoc, snapshot.to_dict() or {}, path=snapshot.reference.path
@@ -416,18 +418,28 @@ class JpdDidData:
     def list_calendar_fixtures(self, year: int, month: int) -> list[dict[str, str]]:
         """Only dates/leagues for calendar dots; never open RAW or Drafts."""
         next_year, next_month = (year + 1, 1) if month == 12 else (year, month + 1)
-        def read_format(separator: str) -> list[dict[str, str]]:
+        def read_format(separator: str) -> list[tuple[str, dict[str, str]]]:
             start = f"{year}{separator}{month:02d}{separator}01"
             end = f"{next_year}{separator}{next_month:02d}{separator}01"
             query = self.db.collection("matches").select(["date", "leagueId"]).where(
                 filter=FieldFilter("date", ">=", start)
             ).where(filter=FieldFilter("date", "<", end))
-            return [{"date": self._normalise_match_date(values["date"]).replace(".", "-"),
-                     "leagueId": str(values.get("leagueId") or "")}
+            return [(snapshot.id, {"date": self._normalise_match_date(values["date"]).replace(".", "-"),
+                                   "leagueId": str(values.get("leagueId") or "")})
                     for snapshot in query.stream(retry=None, timeout=20)
-                    if (values := snapshot.to_dict())]
+                    if (values := snapshot.to_dict()) and self._date_in_month(values.get("date"), year, month)]
+        # The format ranges overlap ("2026.12.03" also falls in the "-" range), so
+        # keep each match once.
         with ThreadPoolExecutor(max_workers=3, thread_name_prefix="calendar-dates") as executor:
-            return [item for rows in executor.map(read_format, ("", "-", ".")) for item in rows]
+            fixtures = {match_id: item for rows in executor.map(read_format, ("", "-", ".")) for match_id, item in rows}
+        return list(fixtures.values())
+
+    @classmethod
+    def _date_in_month(cls, value: Any, year: int, month: int) -> bool:
+        try:
+            return cls._normalise_match_date(value).startswith(f"{year:04d}.{month:02d}.")
+        except BackendError:
+            return False
 
     def list_matches_for_day(self, day: str) -> list[tuple[str, MatchDoc]]:
         canonical = self._normalise_match_date(day)
@@ -613,6 +625,34 @@ class JpdDidData:
         with self._match_cache_lock:
             for gm_id in matches:
                 self._match_cache.pop(gm_id, None)
+
+    def delete_schedule_match(self, gm_id: str) -> None:
+        """Delete a fixture together with its temporary input Drafts.
+
+        Drafts only serve input for an existing fixture; without the match they
+        can never be entered again. Firestore keeps subcollections of a deleted
+        document, so each Draft is deleted recursively (records, cards, ...).
+        """
+        match_ref = self.db.collection("matches").document(gm_id)
+        if not match_ref.get(retry=None, timeout=10).exists:
+            raise BackendError("경기가 이미 삭제되었습니다. 새로고침하세요.", status_code=404, code="match_not_found")
+        draft_refs = [self.db.collection("inputDrafts").document(self._input_draft_id(gm_id, side)) for side in ("H", "A")]
+        for snapshot in self.db.get_all(draft_refs, retry=None, timeout=20):
+            if not snapshot.exists:
+                continue
+            draft = snapshot.to_dict() or {}
+            if draft.get("liveClosed"):
+                continue
+            if self._draft_lifecycle(draft) not in {"ready", "final"}:
+                raise BackendError("분석관이 입력 중인 경기는 삭제할 수 없습니다.", status_code=409, code="match_input_live")
+        for reference in draft_refs:
+            self.db.recursive_delete(reference)
+        # The schedule read model belongs to the fixture and would otherwise
+        # keep listing it in collection-group month queries.
+        self._input_summary_reference(gm_id).delete(retry=None, timeout=20)
+        match_ref.delete(retry=None, timeout=20)
+        with self._match_cache_lock:
+            self._match_cache.pop(gm_id, None)
 
     def _update_input_summary_side(self, gm_id: str, side: Side, *, input_state: dict[str, Any], collaboration: dict[str, Any], score: dict[str, int] | None = None) -> None:
         """Update only one team's schedule fields without rereading either Draft.
@@ -2578,7 +2618,13 @@ class JpdDidData:
         round_to: int | None = None,
         league: str | None = None,
     ) -> dict[str, Any]:
-        """Aggregate analyst work from collaborative Drafts."""
+        """Aggregate analyst work from the official data: fixtures in ``matches``
+        and their final RAW recordings.
+
+        Drafts are temporary collaboration storage and are never read here. A
+        fixture deleted from the schedule therefore drops out immediately, even
+        when its Draft or RAW subcollections still exist.
+        """
         def normalized_date(value: Any) -> str:
             digits = re.sub(r"\D", "", str(value or ""))
             return digits[:8] if len(digits) >= 8 else ""
@@ -2594,39 +2640,33 @@ class JpdDidData:
 
         from_key = normalized_date(date_from)
         to_key = normalized_date(date_to)
-        drafts = []
-        match_ids: set[str] = set()
-        query = self.db.collection("inputDrafts").select([
-            "gmId", "side", "participants", "updatedAt", "status", "sharedState",
-            "payload.status", "payload.matchSnapshot", "payload.homeScore", "payload.awayScore", "payload.records",
-        ])
+        # Only DID-input recordings carry a recorders map; legacy SQL imports
+        # have recorderIds only and were never part of this dashboard. A
+        # collection-group read without filters needs no extra index.
+        recordings = []
+        query = self.db.collection_group("recordings").select(["status", "recorders", "updatedAt", "kpi.DAP"])
         for snapshot in query.stream(retry=None, timeout=45):
+            match_ref = snapshot.reference.parent.parent
             document = snapshot.to_dict() or {}
-            gm_id = str(document.get("gmId") or "")
-            side = document.get("side")
-            participants = document.get("participants")
-            if not gm_id or side not in {"H", "A"} or not isinstance(participants, dict):
+            recorders = document.get("recorders")
+            if (match_ref is None or snapshot.id not in {"H", "A"} or document.get("status") != "final"
+                    or not isinstance(recorders, dict)):
                 continue
             participant_rows = [
                 {
                     "uid": uid,
-                    "name": str(participant.get("name") or uid),
-                    "role": participant["role"],
-                    "level": "basic" if participant.get("level") == "basic" else "advanced",
+                    "name": str(entry.get("name") or uid),
+                    "role": "primary" if entry.get("rank") == "main" else "assistant",
+                    "level": "advanced",
                 }
-                for uid, participant in participants.items()
-                if isinstance(participant, dict) and participant.get("role") in {"primary", "assistant"}
+                for uid, entry in recorders.items()
+                if isinstance(entry, dict) and entry.get("rank") in {"main", "sub"}
             ]
-            if not participant_rows:
-                continue
-            payload = document.get("payload") if isinstance(document.get("payload"), dict) else {}
-            shared = document.get("sharedState") if isinstance(document.get("sharedState"), dict) else {}
-            status = str(shared.get("halfStatus") or payload.get("status") or document.get("status") or "ready")
-            if not lifecycle or status == lifecycle:
-                match_ids.add(gm_id)
-                drafts.append((snapshot.reference, gm_id, side, document.get("updatedAt"), payload, shared, status, participant_rows))
+            if participant_rows:
+                recordings.append((snapshot.reference, match_ref.id, snapshot.id, document, participant_rows))
 
-        matches = self.get_documents_by_ids("matches", match_ids)
+        # Missing match documents (deleted fixtures) are simply absent here.
+        matches = self.get_documents_by_ids("matches", {gm_id for _, gm_id, _, _, _ in recordings})
 
         sessions: list[dict[str, Any]] = []
         record_sources = []
@@ -2636,20 +2676,24 @@ class JpdDidData:
         # League options are collected before the league/round filters so the
         # menu keeps listing every league while one is selected.
         league_counts: dict[str, int] = {}
-        for reference, gm_id, side, updated_at, payload, shared, status, participant_rows in drafts:
-            match = matches.get(gm_id, {})
-            match_snapshot = payload.get("matchSnapshot") if isinstance(payload.get("matchSnapshot"), dict) else {}
-            match_date = normalized_date(match.get("date") or match_snapshot.get("date"))
+        for reference, gm_id, side, document, participant_rows in recordings:
+            match = matches.get(gm_id)
+            if match is None:
+                continue
+            status = "final"
+            if lifecycle and status != lifecycle:
+                continue
+            match_date = normalized_date(match.get("date"))
             if (from_key and (not match_date or match_date < from_key)) or (to_key and (not match_date or match_date > to_key)):
                 continue
 
-            league_id = str(match.get("leagueId") or match_snapshot.get("leagueId") or "")
+            league_id = str(match.get("leagueId") or "")
             if league_id:
                 league_counts[league_id] = league_counts.get(league_id, 0) + 1
             if league and league_id != league:
                 continue
 
-            raw_round = match.get("round") if match.get("round") is not None else match_snapshot.get("round")
+            raw_round = match.get("round")
             round_no = as_int(raw_round, 0) or None
             if round_no:
                 available_rounds.add(round_no)
@@ -2661,7 +2705,6 @@ class JpdDidData:
             home_id = str(match.get("homeTeamId") or "")
             away_id = str(match.get("awayTeamId") or "")
             team_id, opponent_id = (away_id, home_id) if side == "A" else (home_id, away_id)
-            score_source = shared if "homeScore" in shared else payload
             match_score = match.get("score") if isinstance(match.get("score"), dict) else {}
             sessions.append({
                 "gmId": gm_id,
@@ -2672,32 +2715,27 @@ class JpdDidData:
                 "opponentId": opponent_id,
                 "leagueId": league_id or "-",
                 "round": raw_round,
-                "score": {"home": as_int(score_source.get("homeScore", match_score.get("home", 0))), "away": as_int(score_source.get("awayScore", match_score.get("away", 0)))},
-                "updatedAt": timestamp_value(updated_at),
+                "score": {"home": as_int(match_score.get("home")), "away": as_int(match_score.get("away"))},
+                "updatedAt": timestamp_value(document.get("updatedAt")),
                 "participants": participant_rows,
             })
-            record_sources.append((reference, payload))
+            kpi = document.get("kpi") if isinstance(document.get("kpi"), dict) else {}
+            record_sources.append((reference, gm_id, side, kpi.get("DAP")))
 
         def read_session_kpis(source) -> tuple[int, int]:
-            reference, payload = source
-            # Prefer each live record document when present. The checkpoint
-            # payload supplies the completed-half fallback and old Draft data.
-            record_map = {
-                str(record.get("id")): record
-                for record in payload.get("records", [])
-                if isinstance(record, dict) and record.get("id")
-            }
-            for record_snapshot in reference.collection("records").stream(retry=None, timeout=30):
+            reference, gm_id, side, stored_dap = source
+            records = reference.collection("records")
+            if isinstance(stored_dap, (int, float)):
+                # The final KPI stored on RAW is what the match report shows.
+                count = records.count().get(retry=None, timeout=30)
+                return int(stored_dap), int(count[0][0].value)
+            kpi_records = []
+            for record_snapshot in records.stream(retry=None, timeout=30):
                 record = record_snapshot.to_dict() or {}
-                if record.get("deleted"):
-                    record_map.pop(record_snapshot.id, None)
-                else:
-                    record_map[record_snapshot.id] = {"id": record_snapshot.id, **record}
-            kpi_records = [
-                KpiRecord(
-                    id=str(record.get("id") or record_id),
+                kpi_records.append(KpiRecord(
+                    id=record_snapshot.id,
                     half=str(record.get("half") or "H1"),
-                    seconds=as_int(record.get("halfSeconds", record.get("seconds", 0))),
+                    seconds=as_int(record.get("halfSeconds", 0)),
                     seq=as_int(record.get("seq")),
                     act=str(record.get("act") or ""),
                     res=str(record.get("res") or ""),
@@ -2707,18 +2745,16 @@ class JpdDidData:
                     shoot_pos_y=record.get("shootPosY"),
                     shoot_dsp_range=record.get("shootDspRange"),
                     is_shot=record.get("isShot"),
-                    created_by=str(record.get("updatedBy") or ""),
-                )
-                for record_id, record in record_map.items()
-            ]
-            dap = calculate_kpis(kpi_records).team_kpi["DAP"] if kpi_records else 0
-            return dap, len(kpi_records)
+                    created_by=str(record.get("createdBy") or ""),
+                ))
+            dap = calculate_kpis(reviewed_records(gm_id, side, kpi_records)).team_kpi["DAP"] if kpi_records else 0
+            return int(dap), len(kpi_records)
 
         team_ids = {session[key] for session in sessions for key in ("teamId", "opponentId")}
         participant_ids = {participant["uid"] for session in sessions for participant in session["participants"]}
         if sessions:
             # Bound concurrent Firestore reads while avoiding a network round
-            # trip for every team in sequence. Map preserves Draft order.
+            # trip for every team in sequence. Map preserves session order.
             with ThreadPoolExecutor(max_workers=8, thread_name_prefix="analyst-dashboard") as executor:
                 teams_future = executor.submit(self.get_documents_by_ids, "teams", team_ids)
                 profiles_future = executor.submit(self.get_documents_by_ids, "recorders", participant_ids)

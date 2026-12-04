@@ -332,8 +332,10 @@ onMounted(loadCalendar)
 
 // 리그 필터: 월이 바뀌어도 선택은 유지하고, 그 달에 경기가 없어도 옵션은 남긴다.
 const selectedLeague = ref<string>('all')
+// 그 달에 경기가 없어도 항상 고를 수 있는 리그.
+const fixedLeagues = ['LALIGA']
 const leagueOptions = computed(() => {
-  const leagues = new Set(calendarFixtures.value.map(match => match.leagueId).filter(Boolean))
+  const leagues = new Set([...fixedLeagues, ...calendarFixtures.value.map(match => match.leagueId).filter(Boolean)])
   if (selectedLeague.value !== 'all') leagues.add(selectedLeague.value)
   return [...leagues].sort((a, b) => a.localeCompare(b))
 })

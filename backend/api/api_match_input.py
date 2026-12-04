@@ -978,6 +978,12 @@ def create_schedule_matches(request: ScheduleMatchesCreateRequest) -> dict:
     return {"status": "ok", "gmIds": list(matches)}
 
 
+@router.delete("/match-input/schedules/{gm_id}", include_in_schema=False, dependencies=[Depends(manager_user)])
+def delete_schedule_match(gm_id: str) -> dict:
+    JpdDidData().delete_schedule_match(gm_id)
+    return {"status": "ok", "gmId": gm_id}
+
+
 @router.get("/match-input/calendar", include_in_schema=False)
 def list_input_calendar(year: int = Query(..., ge=2000, le=2100), month: int = Query(..., ge=1, le=12), _: RequiredUser = None) -> dict:
     return {"status": "ok", "fixtures": JpdDidData().list_calendar_fixtures(year, month)}

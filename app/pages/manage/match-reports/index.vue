@@ -240,7 +240,9 @@ onBeforeUnmount(() => matchRequest?.abort())
           <img v-if="match.home.crestUrl && !brokenCrests.has(match.home.crestUrl)" :src="match.home.crestUrl" alt="" @error="brokenCrests.add(match.home.crestUrl)">
           <span v-else class="crestEmpty" aria-hidden="true" />
         </span>
-        <span class="score">{{ match.score.home ?? '-' }} <i>:</i> {{ match.score.away ?? '-' }}</span>
+        <!-- 분석이 끝난 팀이 하나도 없으면 저장된 점수가 기본값 0:0이라 표시하지 않는다. -->
+        <span v-if="match.home.final || match.away.final" class="score">{{ match.score.home ?? '-' }} <i>:</i> {{ match.score.away ?? '-' }}</span>
+        <span v-else class="score pending">vs</span>
         <span class="team away" :class="{ mine: isAnalystSide(match.away) }">
           <img v-if="match.away.crestUrl && !brokenCrests.has(match.away.crestUrl)" :src="match.away.crestUrl" alt="" @error="brokenCrests.add(match.away.crestUrl)">
           <span v-else class="crestEmpty" aria-hidden="true" />
@@ -291,6 +293,7 @@ onBeforeUnmount(() => matchRequest?.abort())
 .crestEmpty { width: 26px; height: 26px; flex: none; margin: 1px; box-sizing: border-box; border: 2px solid rgba(255,255,255,.22); border-radius: 50%; background: rgba(255,255,255,.04); }
 .score { text-align: center; font-size: 20px; font-weight: 850; font-variant-numeric: tabular-nums; }
 .score i { color: rgba(255,255,255,.35); font-style: normal; }
+.score.pending { color: rgba(255,255,255,.35); font-size: 14px; font-weight: 700; }
 .reportSlot { display: flex; justify-content: center; gap: 6px; }
 .reportBtn { display: inline-flex; align-items: center; gap: 6px; height: 44px; padding: 0 12px; border: 1px solid rgba(99,207,226,.5); border-radius: 6px; background: rgba(99,207,226,.08); color: #8ce6f5; font: inherit; cursor: pointer; }
 .reportBtn:active { background: rgba(99,207,226,.24); }

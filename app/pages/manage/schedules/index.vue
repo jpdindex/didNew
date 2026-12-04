@@ -6,7 +6,7 @@
 // 통째로 깨뜨리고, 같은 gm_id로 다시 저장하면 Firestore가 말없이 덮어쓰므로
 // (1) 형식 검증 (2) 같은 리그 기존 gm_id와의 패턴 비교 (3) 중복 확인을 반드시 거친다.
 
-import { collection, deleteDoc, deleteField, doc, getDoc, getDocs, orderBy, query, setDoc, Timestamp, type Firestore } from 'firebase/firestore'
+import { collection, deleteField, doc, getDoc, getDocs, orderBy, query, setDoc, Timestamp, type Firestore } from 'firebase/firestore'
 import * as XLSX from 'xlsx'
 import type { MatchDoc, StadiumDoc, TeamDoc, TeamSeasonEntry } from '~/types/schema'
 import { calendarFixture, normalizeCalendarTeam, type CalendarEvent } from '~/utils/calendarFixtures'
@@ -147,7 +147,8 @@ async function deleteMatch(m: MatchRow) {
   if (!confirm(`gm_id "${m.id}" (${teamLabel(m.homeTeamId)} vs ${teamLabel(m.awayTeamId)})를 삭제하시겠습니까?`)) return
   deletingId.value = m.id
   try {
-    await deleteDoc(doc(db, 'matches', m.id))
+    // 백엔드가 경기 문서와 함께 임시 입력 Draft(inputDrafts/{gmId}_H·_A)까지 지운다.
+    await request(`/api/v1/match-input/schedules/${encodeURIComponent(m.id)}`, { method: 'DELETE' })
     matches.value = matches.value.filter(x => x.id !== m.id)
   } catch (e) {
     loadError.value = e instanceof Error ? e.message : String(e)
