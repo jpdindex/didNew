@@ -474,6 +474,16 @@ def dotted_date(value: str) -> str:
     return f'{digits[:4]}.{digits[4:6]}.{digits[6:]}'
 
 
+def kickoff_field(match: dict[str, Any]) -> dict[str, str]:
+    """MultiSheet gm_time (legacy SQL name of matches.kickoffTime, "HH:MM").
+
+    An unknown kickoff is omitted rather than sent as NULL, so a time already
+    stored at the destination is never cleared by a fixture without one.
+    """
+    value = str(match.get('kickoffTime') or '').strip()
+    return {'gm_time': value} if re.fullmatch(r'([01]\d|2[0-3]):[0-5]\d', value) else {}
+
+
 def player_game_type(lineup: dict[str, Any], position: str) -> str | None:
     if lineup.get('type') == 'START':
         return 'GK' if lineup.get('slot') == 'gk' or position == 'GK' else 'KY'
@@ -751,7 +761,8 @@ def build_preview(evidence: dict[str, Any], match_id: str, *, covers: Any, match
                 check(prefix + 'interval-total-' + metric, sum(bins[metric]) == expected,
                       intervals=sum(bins[metric]), total=expected)
             common = {'gm_id': match_id, 'gm_round': match['round'], 'PlSeason': season}
-            wide = dict(common, gm_date=dotted_date(match['date']), t_code=idx, team_type='HOME' if side == 'H' else 'AWAY')
+            wide = dict(common, gm_date=dotted_date(match['date']), **kickoff_field(match),
+                        t_code=idx, team_type='HOME' if side == 'H' else 'AWAY')
             series = rating.get('jmxSeries') or []
             if len(series) != 20:
                 raise ValueError('Expected 20 stored JMX intervals')
@@ -3645,7 +3656,7 @@ def round_default_documents(fixtures, codes, slots, existing, *, force=False, pr
                          f'{side}-DWL': 'D', f'{side}-FX': 40.0,
                          **{f'{side}-{"TAP" if m == "gi_tmp" else m}': 0 for m in KPI_ALIASES},
                          **{f'6{side}-{m}': 0 for m in METRICS}})
-            sheet = {**common, 't_code': idx, 'team_type': team_type}
+            sheet = {**common, **kickoff_field(match), 't_code': idx, 'team_type': team_type}
             wide = dict(sheet)
             for metric in fields:
                 bins = {f'{metric}-{interval_name(i)}': NULL for i in range(20)}
