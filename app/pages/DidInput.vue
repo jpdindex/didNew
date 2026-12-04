@@ -1412,7 +1412,8 @@ const pendingShot = ref<PendingShot | null>(null)
 // visibleRecords.length 만 보면 경기장을 찍은 직후(액트를 고르기 전)엔 스크롤이 안 따라간다.
 // (rows 가 pendingPos/pendingShot 을 참조하므로, 이 둘이 선언된 뒤에 watch 를 걸어야 한다.)
 watch(() => rows.value.length, async (len, prevLen) => {
-  if (historyPinned.value || editingId.value || playerPickFor.value) return
+  // 구간을 고르는 중에는 새 기록이 들어와도 표를 움직이지 않는다.
+  if (historyPinned.value || editingId.value || playerPickFor.value || rangeMode.value) return
   // 삭제 등으로 줄어들 때는 스크롤을 그대로 둔다 — 중간 기록(예: 417번)을 지웠는데
   // 맨 아래(마지막 기록)로 튀어 내려가지 않고 지운 자리를 계속 보여주도록.
   if (len < prevLen) return
@@ -1424,7 +1425,7 @@ watch(() => rows.value.length, async (len, prevLen) => {
     return
   }
   await nextTick()
-  if (historyPinned.value || editingId.value || playerPickFor.value) return
+  if (historyPinned.value || editingId.value || playerPickFor.value || rangeMode.value) return
   if (tableEl.value) tableEl.value.scrollTop = tableEl.value.scrollHeight
 })
 
@@ -2230,6 +2231,12 @@ const lastInputMarkerPos = computed(() => {
   const y = rec.posY ?? last.y
   return { left: x + '%', top: y + '%' }
 })
+// 방금 입력한 기록 행 — 경기장의 마지막 입력 점과 같은 기록을 청록색으로 표시한다.
+// 새 위치를 찍어 가안 행이 생기거나 다른 기록을 보거나 수정하는 중에는 그쪽 표시를 따른다.
+const justEnteredId = computed(() => {
+  if (!lastInputPos.value || pendingPos.value || peekId.value || editingId.value) return null
+  return lastInputPos.value.id
+})
 const infoCellRect = computed(() => {
   if (displayPos.value) return null // 정확한 좌표가 있으면 사각형 대신 점으로 보여준다
   const r = editingId.value ? editingRecord.value : infoRecord.value
@@ -2465,6 +2472,8 @@ function clickResult(res: 'X' | 'B') {
   const last = isEditMode || historyPinned.value
     ? [...visibleRecords.value].reverse().find(r => r.seconds <= draftSeconds.value)
     : records.value[records.value.length - 1]
+  // 마지막 입력 점은 방금 찍은 위치의 기록에 붙인다 — 액트를 마감한 경우 액트가 아니라 새 결과 기록.
+  let markerId: string | undefined
   if (last && last.res === 'O') {
     const beforeIds = new Set(records.value.map(record => record.id))
     applyResult(records.value, last.id, res, {
@@ -2475,10 +2484,9 @@ function clickResult(res: 'X' | 'B') {
     markRecordDirty(last.id)
     lastTap.value = { id: last.id, key: res }
     for (const record of records.value) if (!beforeIds.has(record.id)) markRecordDirty(record.id)
-    if (isEditMode || historyPinned.value) {
-      const resultRec = records.value[records.value.findIndex(r => r.id === last.id) + 1]
-      if (resultRec) placeInsertedRecords([resultRec.id])
-    }
+    const resultRec = records.value.find(record => !beforeIds.has(record.id))
+    markerId = resultRec?.id
+    if (resultRec && (isEditMode || historyPinned.value)) placeInsertedRecords([resultRec.id])
     // 골 존 결과를 기다리던 슛이 여기(킥 패널 X/B)로 먼저 마감되면(골문 도달 전 저지),
     // 그 레코드는 이미 끝난 것이므로 골 존을 또 눌러 덮어쓰지 못하게 참조를 지운다.
     if (pendingShot.value?.id === last.id) pendingShot.value = null
@@ -2498,7 +2506,7 @@ function clickResult(res: 'X' | 'B') {
     const previous = recIndex > 0 ? records.value[recIndex - 1] : null
     if (previous) markRecordDirty(previous.id)
   }
-  lastInputPos.value = { id: lastTap.value!.id, ...pendingPos.value }
+  lastInputPos.value = { id: markerId ?? lastTap.value!.id, ...pendingPos.value }
   pendingPos.value = null
   pendingCell.value = null
   flashCell.value = null
@@ -2966,7 +2974,7 @@ async function finishHalf() {
             </div>
             <div class="tbody">
               <div v-for="r in rows" :key="r.id" class="trow" :data-row-id="r.id"
-                :class="{ pending: r.isDap, editing: editingId === r.id, peeking: peekId === r.id, rangeSel: rangeMode && rangeSelectedIds.has(r.id), rangeAnchor: rangeMode && r.id === rangeStartId && !rangeEndId, draft: r.draft, jumped: jumpedRowId === r.id }"
+                :class="{ pending: r.isDap, editing: editingId === r.id, peeking: peekId === r.id, rangeSel: rangeMode && rangeSelectedIds.has(r.id), rangeAnchor: rangeMode && r.id === rangeStartId && !rangeEndId, draft: r.draft, jumped: jumpedRowId === r.id, justEntered: justEnteredId === r.id }"
                 @pointerdown="!r.draft && startPress(r.id, $event)" @pointerup="!r.draft && endPress(r.id, $event)"
                 @pointermove="movePress" @pointercancel="cancelPress" @lostpointercapture="cancelPress" @contextmenu.prevent>
                 <template v-if="editingId === r.id">
@@ -3274,8 +3282,9 @@ async function finishHalf() {
                 </div>
                 <LiveRoomStatus v-if="editingId || pendingOuterResult || cardPlayerEditTarget || editingSubIndex !== null" compact :status="roomStatus" @accept-server="acceptServer" @keep-local="keepLocal" />
                 <!-- 수정 화면의 기록 더보기·구간 수정은 골대 위에 둔다 (스코어바에 두면 팀 이름이 밀려나고, 경기장 아래에 두면 코너 위치 입력과 겹친다) -->
-                <div v-if="isEditMode" class="editTools">
-                  <button class="scoreTool" :class="{ on: tableExpanded }"
+                <!-- 실시간 입력 중에도 같은 자리에서 구간 수정을 쓴다(SIZE-UP 에서는 이 줄이 숨겨진다) -->
+                <div class="editTools">
+                  <button v-if="isEditMode" class="scoreTool" :class="{ on: tableExpanded }"
                     @click="tableExpanded = !tableExpanded">{{ tableToggleLabel }}</button>
                   <button class="scoreTool" :class="{ on: rangeMode }" @click="toggleRangeMode">구간 수정</button>
                 </div>
@@ -4557,11 +4566,22 @@ button {
   touch-action: manipulation
 }
 
+/* 지금 입력 중인 가안 행 — 경기 중 한눈에 찾도록 청록 배경 + 왼쪽 띠로 진하게 표시 */
 .trow.draft {
-  color: rgba(255, 255, 255, .4);
+  color: rgba(255, 255, 255, .9);
   font-style: italic;
+  font-weight: 700;
   cursor: default;
-  background: rgba(255, 255, 255, .07)
+  background: rgba(45, 212, 191, .26);
+  box-shadow: inset 4px 0 #2dd4bf
+}
+
+/* 방금 입력한 기록 행 — 가안 행과 같은 청록색으로 이어서 표시 */
+.trow.justEntered {
+  color: #fff;
+  font-weight: 700;
+  background: rgba(45, 212, 191, .26);
+  box-shadow: inset 4px 0 #2dd4bf
 }
 
 .trow.editing {
