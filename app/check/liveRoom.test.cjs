@@ -1705,6 +1705,22 @@ test('both pages retain starter and bench choices when an empty setup arrives', 
   }
 })
 
+test('halftime lobby substitution starts at H2 00:01, displayed as 45:01', () => {
+  const source = fs.readFileSync(path.resolve(__dirname, '../pages/TeamSelection.vue'), 'utf8')
+  const fn = source.slice(source.indexOf('function subMoment()'), source.indexOf('/** Submit:', source.indexOf('function subMoment()')))
+  const game = { value: { halfStatus: 'H1_done', seconds: 2822 } }
+  const context = vm.createContext({ game })
+  vm.runInContext(transformSync(fn, { loader: 'ts' }).code, context)
+  const moment = context.subMoment()
+  assert.equal(moment.half, 'H2')
+  assert.equal(moment.seconds, 1)
+  const module = { exports: {} }
+  vm.runInNewContext(transformSync(fs.readFileSync(path.resolve(__dirname, '../utils/matchClock.ts'), 'utf8'), {
+    loader: 'ts', format: 'cjs',
+  }).code, { module, exports: module.exports })
+  assert.equal(module.exports.formatMatchClock(moment.seconds, moment.half), '45:01')
+})
+
 function halfEntryEnvironment({ baseline = false, delayed = false, differentPeerSetup = false } = {}) {
   const vueDir = fs.readdirSync(path.resolve(__dirname, '../../node_modules/.pnpm')).find(name => name.startsWith('vue@'))
   const vue = require(path.resolve(__dirname, '../../node_modules/.pnpm', vueDir, 'node_modules/vue'))

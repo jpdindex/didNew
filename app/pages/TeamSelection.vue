@@ -1957,14 +1957,14 @@ function onSubDrop(targetId: string) {
  *  - ready        : 아직 경기 전 → 보통 후반 막판에 나올 교체이므로 후반 45:00을 기본값으로 미리 채운다.
  *  - final        : 경기가 끝났으니 교체가 아니다. 기록 안 남김(null)
  *  - H1/H2/H3/H4  : 그 half 를 정지시켜 두고 나온 상태 → 정지된 그 시각
- *  - H1_done      : 하프타임 교체 → 후반으로 들어오되, ready 와 같은 이유로 45:00을 기본값으로 채운다
+ *  - H1_done      : 하프타임 교체 → 후반 시작 직후인 H2 00:01
  *  - H2_done      : 연장 전반 시작(0초)
  */
 function subMoment(): { half: Half; seconds: number } | null {
   const st = game.value.halfStatus
   if (st === 'ready') return { half: 'H2', seconds: 45 * 60 }
   if (st === 'final') return null
-  if (st === 'H1_done') return { half: 'H2', seconds: 45 * 60 }
+  if (st === 'H1_done') return { half: 'H2', seconds: 1 }
   if (st === 'H2_done') return { half: 'H3', seconds: 0 }
   if (st === 'H3_done') return { half: 'H4', seconds: 0 }
   if (st === 'H4_done') return null

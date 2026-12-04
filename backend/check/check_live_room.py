@@ -795,7 +795,7 @@ def test_halftime_setup_submit_restores_lineup_and_subs_without_changing_raw(sdk
     # TeamSelection submits the swapped lineup and its substitution history together.
     lineup = [{'playerId': 'one', 'slot': 'b0', 'type': 'BENCH', 'order': 1, 'no': '10', 'name': 'One', 'pos': 'FW'},
               {'playerId': 'two', 'slot': 'o0', 'type': 'START', 'order': 1, 'no': '20', 'name': 'Two', 'pos': 'FW'}]
-    sub = {'id': 'halftime-sub', 'half': 'H2', 'seconds': 2700, 'outPlayer': 'one', 'inPlayer': 'two'}
+    sub = {'id': 'halftime-sub', 'half': 'H2', 'seconds': 1, 'outPlayer': 'one', 'inPlayer': 'two'}
     request = InputSetupWriteRequest(commandId='halftime-submit', baseRevision=0, roomEpoch=0,
         payload={**payload(), 'status': 'H1_done', 'lineup': lineup},
         clientState={'side': 'left', 'subs': [sub]}, syncScope='setup')
@@ -803,7 +803,8 @@ def test_halftime_setup_submit_restores_lineup_and_subs_without_changing_raw(sdk
     assert live.execute_command(sdk_data, 'm', 'H', 'setup', request, 'p') == receipt
     heads, setups = live.read_lobby_snapshot(sdk_data, 'm')
     assert heads['H']['status'] == 'H1_done'
-    assert setups['H']['lineup'] == request.payload.model_dump(mode='json')['lineup']
+    assert setups['H']['lineupIsBaseline'] is True
+    assert {row['playerId']: row['slot'] for row in setups['H']['lineup']} == {'one': 'o0', 'two': 'b0'}
     assert setups['H']['lineupIsBaseline'] is True
     assert setups['H']['subs'] == [sub]
     restored = sdk_data.get_input_draft('m', 'H')
@@ -1036,6 +1037,53 @@ def test_late_edit_does_not_overwrite_a_newer_explicit_recreation(data):
         edit=edit(500, before={'record:r': original})), 'p')
     receipt = live.execute_command(data, 'm', 'H', 'draft', command('late', [record(player='late')], scope='records', edit=edit(400)), 'a')
     assert receipt['event']['records'][0]['playerId'] == 'new'
+
+
+def test_full_setup_keeps_substitution_out_of_baseline_and_delete_restores_starter(data):
+    before = [
+        {'playerId': 'starter', 'slot': 'o0', 'order': 1, 'type': 'START', 'name': 'Starter', 'no': '8', 'pos': 'MF'},
+        {'playerId': 'bench', 'slot': 'b0', 'order': 1, 'type': 'BENCH', 'name': 'Bench', 'no': '20', 'pos': 'MF'},
+    ]
+    sub = {'id': 'half-time', 'half': 'H2', 'seconds': 1, 'outPlayer': 'starter', 'inPlayer': 'bench'}
+    initial = payload()
+    initial['lineup'] = before
+    live.execute_command(data, 'm', 'H', 'setup', InputSetupWriteRequest(
+        commandId='initial', baseRevision=0, roomEpoch=0, payload=initial, clientState={'subs': []}), 'p')
+    applied = payload()
+    applied['lineup'] = [dict(before[0], slot='b0', type='BENCH'), dict(before[1], slot='o0', type='START')]
+    live.execute_command(data, 'm', 'H', 'setup', InputSetupWriteRequest(
+        commandId='lobby-submit', baseRevision=1, roomEpoch=0, payload=applied, clientState={'subs': [sub]}), 'p')
+    reference = data._input_setup_reference('m', 'H')
+    def setup():
+        return data._with_input_setup_subs(reference, data._normalise_input_setup(reference.get().to_dict()['setup']))
+    assert {row['playerId']: row['slot'] for row in setup()['lineup']} == {'starter': 'o0', 'bench': 'b0'}
+    assert {row['playerId']: row['name'] for row in setup()['lineup']} == {'starter': 'Starter', 'bench': 'Bench'}
+    assert setup()['subs'] == [sub]
+    live.execute_command(data, 'm', 'H', 'setup', InputSetupWriteRequest(
+        commandId='input-delete', baseRevision=2, roomEpoch=0, payload=initial,
+        clientState={'subs': []}, deletedSubIds=[sub['id']], syncScope='substitutions'), 'p')
+    assert setup()['subs'] == []
+    assert {row['playerId']: row['slot'] for row in setup()['lineup']} == {'starter': 'o0', 'bench': 'b0'}
+
+
+def test_baseline_normalization_does_not_swap_an_unapplied_substitution():
+    lineup = [{'playerId': 'starter', 'slot': 'o0', 'type': 'START'},
+              {'playerId': 'bench', 'slot': 'b0', 'type': 'BENCH'}]
+    sub = {'half': 'H2', 'seconds': 1, 'outPlayer': 'starter', 'inPlayer': 'bench'}
+    first = JpdDidData._lineup_before_substitutions(lineup, [sub])
+    assert first == JpdDidData._lineup_before_substitutions(first, [sub])
+    assert first[0]['playerId'] == 'starter' and first[0]['slot'] == 'o0'
+
+
+def test_baseline_normalization_reverses_a_chain_without_mixing_player_profiles():
+    lineup = [{'playerId': 'a', 'slot': 'b0', 'type': 'BENCH', 'name': 'A'},
+              {'playerId': 'b', 'slot': 'b1', 'type': 'BENCH', 'name': 'B'},
+              {'playerId': 'c', 'slot': 'o0', 'type': 'START', 'name': 'C'}]
+    subs = [{'id': 'one', 'half': 'H2', 'seconds': 1, 'outPlayer': 'a', 'inPlayer': 'b'},
+            {'id': 'two', 'half': 'H2', 'seconds': 60, 'outPlayer': 'b', 'inPlayer': 'c'}]
+    restored = JpdDidData._lineup_before_substitutions(lineup, subs)
+    assert {row['playerId']: row['slot'] for row in restored} == {'a': 'o0', 'b': 'b0', 'c': 'b1'}
+    assert {row['playerId']: row['name'] for row in restored} == {'a': 'A', 'b': 'B', 'c': 'C'}
 
 
 def test_late_setup_preserves_newer_formation_and_saved_baseline(data):

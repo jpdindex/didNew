@@ -1072,7 +1072,7 @@ class JpdDidData:
 
     @staticmethod
     def _lineup_before_substitutions(lineup: list[dict[str, Any]], subs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Recover the starting slots once when an older Draft becomes event-based."""
+        """Undo applied substitutions while preserving each player's profile."""
         base = [dict(item) for item in lineup if isinstance(item, dict)]
         ordered = sorted(subs, key=lambda item: (str(item.get("half")), int(item.get("seconds", 0)), str(item.get("id"))))
         for sub in reversed(ordered):
@@ -1080,7 +1080,16 @@ class JpdDidData:
             out_index = next((index for index, item in enumerate(base) if item.get("playerId") == out_player), None)
             in_index = next((index for index, item in enumerate(base) if item.get("playerId") == in_player), None)
             if out_index is not None and in_index is not None:
-                base[out_index]["playerId"], base[in_index]["playerId"] = in_player, out_player
+                out_item, in_item = base[out_index], base[in_index]
+                # Already-baseline lineups must not be swapped a second time.
+                if not str(out_item.get('slot', '')).startswith('b') or str(in_item.get('slot', '')).startswith('b'):
+                    continue
+                for field in ('slot', 'order', 'type'):
+                    out_item[field], in_item[field] = in_item.get(field), out_item.get(field)
+        for item in base:
+            starter = item.get('type') == 'START'
+            item.update(inHalf='H1' if starter else None, inSeconds=0 if starter else None,
+                        outHalf=None, outSeconds=None)
         return base
 
     @staticmethod
@@ -1182,7 +1191,7 @@ class JpdDidData:
         next_comparable = {
             "formationKey": previous.get("formationKey", formation_key) if merge_substitutions else formation_key,
             "fieldSide": previous.get("fieldSide") if merge_substitutions else (selected_field_side if selected_field_side in {"left", "right"} else previous.get("fieldSide")),
-            "lineup": base_lineup if merge_substitutions else [item for item in lineup if isinstance(item, dict)],
+            "lineup": base_lineup if merge_substitutions else self._lineup_before_substitutions(lineup, next_subs),
             "inputMode": previous.get("inputMode", "분석") if merge_substitutions else (payload.get("inputMode") if payload.get("inputMode") in {"분석", "실시간"} else previous.get("inputMode", "분석")),
         }
         previous_comparable = {key: previous.get(key) for key in next_comparable}
