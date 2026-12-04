@@ -1038,7 +1038,7 @@ onBeforeUnmount(() => {
                 </div>
                 <div v-if="category.key === 'trajectory' && editing && curveDirectionRequired" class="curve-direction">
                   <p>어느 방향으로 휘었나요? <small>슈팅자가 골대를 바라보는 기준 · 점수 미반영</small></p>
-                  <div class="choices">
+                  <div class="choices direction-choices">
                     <label v-for="direction in (['left', 'center', 'right'] as const)" :key="direction" :class="{ chosen: curveDirection === direction }">
                       <input v-model="curveDirection" type="radio" name="curve-direction" :value="direction" required>
                       <span>{{ curveDirectionLabels[direction] }}</span>
@@ -1310,7 +1310,7 @@ onBeforeUnmount(() => {
             <fieldset v-if="representativeTrajectory && representativeTrajectory !== 'low'" class="representative-field curve-direction" :disabled="approvingRepresentative">
               <legend>대표 커브 방향 · 점수 미반영</legend>
               <p class="muted">선택한 궤적의 최다 방향입니다. 동률이거나 기존 방향 정보가 없으면 관리자가 선택하세요.</p>
-              <div class="choices"><label v-for="direction in representativeProposal.curveDirectionCandidates[representativeTrajectory]" :key="direction" :class="{ chosen: representativeCurveDirection === direction }">
+              <div class="choices direction-choices"><label v-for="direction in representativeProposal.curveDirectionCandidates[representativeTrajectory]" :key="direction" :class="{ chosen: representativeCurveDirection === direction }">
                 <input v-model="representativeCurveDirection" type="radio" name="representative-direction" :value="direction" required>
                 <span>{{ curveDirectionLabels[direction] }}</span><small>{{ representativeProposal.curveDirectionCounts[representativeTrajectory][direction] ?? 0 }}명</small>
               </label></div>
@@ -1371,6 +1371,7 @@ onBeforeUnmount(() => {
 .curve-direction p, .curve-direction-saved { margin-bottom: 8px; color: var(--muted); font-size: 12px; line-height: 1.5; }
 .curve-direction p small { display: block; margin-top: 3px; font-size: 11px; }
 .curve-direction .choices { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.curve-direction .direction-choices { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .curve-direction-saved { margin-top: 8px; }
 .curve-direction-saved small { margin-left: 6px; }
 .representative-button { white-space: nowrap; color: var(--accent); font-size: 12px; }
