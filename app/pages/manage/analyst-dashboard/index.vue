@@ -425,7 +425,6 @@ onMounted(load)
         <NuxtLink class="backBtn" to="/manage">← 데이터 관리</NuxtLink>
         <div class="titleBlock">
           <h1>분석관 운영 현황</h1>
-          <p>분석관별 경기 참여와 DAP 실적</p>
         </div>
         <div class="headerActions">
           <span v-if="generatedLabel" class="stamp">{{ generatedLabel }} 기준</span>

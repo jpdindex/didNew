@@ -37,7 +37,7 @@ def schedule_time_patch(current: dict, body: ScheduleTimeUpdate) -> dict:
             or str(current.get('date', '')).replace('.', '-') != body.previousDate.replace('.', '-')
             or (current.get('kickoffTime') or '') != (body.previousKickoffTime or '')):
         raise BackendError('다른 곳에서 경기 정보가 변경되었습니다. 새로고침 후 다시 비교하세요.', 409, 'schedule_changed')
-    return {'date': body.date.isoformat(), 'kickoffTime': body.kickoffTime, 'updatedAt': utc_now()}
+    return {'date': body.date.isoformat().replace('-', '.'), 'kickoffTime': body.kickoffTime, 'updatedAt': utc_now()}
 
 
 @router.patch('/schedule-time', dependencies=[Depends(manager_user)])

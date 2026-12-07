@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -46,9 +47,12 @@ class ScheduleMatchCreate(BaseModel):
     @field_validator("date")
     @classmethod
     def validate_date(cls, value: str) -> str:
-        if date.fromisoformat(value).isoformat() != value:
-            raise ValueError("날짜를 YYYY-MM-DD 형식으로 입력하세요.")
-        return value
+        # Accept YYYY.MM.DD or YYYY-MM-DD, but always store the single sortable
+        # YYYY.MM.DD form so new fixtures sort together with existing ones.
+        iso = value.replace(".", "-")
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", iso) or date.fromisoformat(iso).isoformat() != iso:
+            raise ValueError("날짜를 YYYY.MM.DD 형식으로 입력하세요.")
+        return iso.replace("-", ".")
 
 
 class ScheduleMatchesCreateRequest(BaseModel):

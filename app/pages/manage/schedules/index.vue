@@ -85,8 +85,9 @@ function isCompleteMatchDate(value: string): boolean {
   return /^\d{4}\.\d{2}\.\d{2}$/.test(value)
 }
 
+// matches.date는 정렬 가능한 YYYY.MM.DD 한 가지 형식으로 저장한다(하이픈 입력도 점으로 맞춘다).
 function matchDateForStorage(value: string): string {
-  return value.replaceAll('.', '-')
+  return value.replaceAll('-', '.')
 }
 
 function applyFormattedDate(event: Event, setValue: (value: string) => void) {
@@ -395,7 +396,7 @@ async function applyCalendarChanges() {
             gmId: change.match.id, leagueId: change.match.leagueId, seasonId: change.match.seasonId,
             homeTeamId: change.match.homeTeamId, awayTeamId: change.match.awayTeamId,
             previousDate: change.previousDate, previousKickoffTime: change.previousKickoffTime || null,
-            date: change.date, kickoffTime: change.kickoffTime,
+            date: change.date.replaceAll('.', '-'), kickoffTime: change.kickoffTime,
           }),
         })
         Object.assign(change.match, result)
@@ -438,7 +439,7 @@ function importCalendarEvents(events: CalendarEvent[]) {
         const date = matchDateForStorage(fixture.date)
         // Unknown kickoff never clears a confirmed time.
         if (isCompleteMatchDate(fixture.date) && fixture.kickoffTime && isValidKickoff(fixture.kickoffTime)
-          && (match.date.replaceAll('.', '-') !== date || (match.kickoffTime || '') !== fixture.kickoffTime)) {
+          && (matchDateForStorage(match.date) !== date || (match.kickoffTime || '') !== fixture.kickoffTime)) {
           const prior = changes.get(match.id)
           if (prior && (prior.date !== date || prior.kickoffTime !== fixture.kickoffTime)) conflicts.add(match.id)
           changes.set(match.id, {

@@ -264,8 +264,8 @@ async function loadCalendar() {
     calendarFixtures.value = fixtures
     const dates = fixtures.filter(item => selectedLeague.value === 'all' || item.leagueId === selectedLeague.value)
       .map(item => normalizeDate(item.date)).sort()
-    // Start with the latest fixture day, then preserve a user's chosen day.
-    const selected = selectedDate.value || dates[dates.length - 1] || ''
+    // 이번 달이면 오늘, 다른 달이면 마지막 경기일로 시작하고, 사용자가 고른 날은 유지한다.
+    const selected = selectedDate.value || defaultDate(dates)
     if (selected !== selectedDate.value) pickDate(selected)
   }
   calendarFixtures.value = []
@@ -349,7 +349,13 @@ function applyLeagueFilter() {
   selectedTeam.value = null
   const dates = calendarFixtures.value.filter(item => selectedLeague.value === 'all' || item.leagueId === selectedLeague.value)
     .map(item => normalizeDate(item.date)).sort()
-  pickDate(dates.includes(selectedDate.value) ? selectedDate.value : dates[dates.length - 1] || '')
+  pickDate(dates.includes(selectedDate.value) ? selectedDate.value : defaultDate(dates))
+}
+
+function defaultDate(dates: string[]) {
+  const isCurrentMonth = viewYear.value === today.getFullYear() && viewMonth.value === today.getMonth()
+  if (isCurrentMonth) return todayYmd
+  return dates[dates.length - 1] || ''
 }
 
 const matchList = computed(() => {

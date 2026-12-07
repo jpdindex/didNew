@@ -90,7 +90,7 @@ def test_schedule_patch_only_changes_time_and_preserves_records():
                    score={'home': 3, 'away': 2}, recording={'id': 'keep'})
     patch = schedule_time_patch(current, time_update())
     assert set(patch) == {'date', 'kickoffTime', 'updatedAt'}
-    assert patch['date'] == '2026-12-18'
+    assert patch['date'] == '2026.12.18'
     assert patch['kickoffTime'] == '20:00'
     assert current['date'] == '2026-12-05'
     assert current['score'] == {'home': 3, 'away': 2}
@@ -126,7 +126,7 @@ def test_schedule_commit_updates_match_and_existing_summary_atomically(monkeypat
     monkeypatch.setattr(module.firestore, 'transactional', lambda fn: fn)
     result = module.update_schedule_time(time_update())
     transaction = db.transaction.return_value
-    assert result['date'] == '2026-12-18'
+    assert result['date'] == '2026.12.18'
     assert transaction.update.call_count == (2 if summary_exists else 1)
     assert transaction.update.call_args_list[0].args[0] is match_ref
     for call in transaction.update.call_args_list:

@@ -436,6 +436,8 @@ def test_schedule_create_publishes_only_new_matches_in_backfilled_month(monkeypa
     request = api_match_input.ScheduleMatchesCreateRequest(matches=[_new_schedule_fixture(1), _new_schedule_fixture(2)])
     result = api_match_input.create_schedule_matches(request)
     assert result["gmIds"] == [item.gmId for item in request.matches]
+    assert store.documents["matches/20262027epltest0001"]["date"] == "2026.10.08"
+    assert api_match_input.ScheduleMatchCreate(**{**_new_schedule_fixture(), "date": "2026.10.08"}).date == "2026.10.08"
     for path, values in before.items():
         assert store.documents[path] == values
     assert len(store.documents) == len(before) + 6
@@ -567,7 +569,7 @@ def test_schedule_create_rejects_existing_id_without_changing_it(monkeypatch):
     assert store.documents == {path: {"status": "final"}}
 
 
-@pytest.mark.parametrize("overrides", [{"date": "2026-02-30"}, {"date": "2026.10.08"}, {"kickoffTime": "24:00"}])
+@pytest.mark.parametrize("overrides", [{"date": "2026-02-30"}, {"date": "2026.02.30"}, {"date": "2026.1.08"}, {"kickoffTime": "24:00"}])
 def test_schedule_create_validates_dates_and_times(overrides):
     from pydantic import ValidationError
     with pytest.raises(ValidationError):

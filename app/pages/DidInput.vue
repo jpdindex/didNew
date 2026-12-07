@@ -4591,7 +4591,7 @@ button {
   background: #f0b429;
   color: #1a1a1a;
   font-weight: 800;
-  font-size: 13px;
+  font-size: 14px;
   position: sticky;
   top: 0;
   /* No 칸(.noCell)이 position:relative 라, z-index 가 없으면 스크롤된 행 번호가 헤더 위로 비친다 */
@@ -4601,7 +4601,8 @@ button {
 .trow {
   color: #ddd;
   padding: 4px 10px;
-  font-size: 14px;
+  font-size: 16px;
+  font-weight: 500;
   min-height: 42px;
   align-items: center;
   border-bottom: 1px solid rgba(255, 255, 255, .06);
