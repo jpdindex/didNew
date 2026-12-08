@@ -318,6 +318,8 @@ test('finalization backs off, stops after three attempts, and retries the same r
   const attached = await env.room.attach('m', 'H', () => {})
   assert.equal(await env.room.submit('m', 'H', 'finalize', {}), false)
   assert.equal(sent.length, 1)
+  assert.equal(attached.status.finalizationPending, true)
+  assert.equal(attached.status.finalizationRetryRequired, false)
   assert.equal(env.timers[0].delay, 3_000)
   await env.room.flush('m', 'H')
   assert.equal(sent.length, 1)
@@ -325,12 +327,14 @@ test('finalization backs off, stops after three attempts, and retries the same r
   env.timers.shift()()
   await new Promise(setImmediate)
   assert.equal(sent.length, 2)
+  assert.equal(attached.status.finalizationRetryRequired, false)
   assert.equal(env.timers[0].delay, 10_000)
   now += 10_000
   env.timers.shift()()
   await new Promise(setImmediate)
   assert.equal(sent.length, 3)
   assert.equal(attached.status.phase, 'error')
+  assert.equal(attached.status.finalizationRetryRequired, true)
   assert.equal(env.timers.length, 0)
 
   const reloaded = environment(transport, env.indexedDB, false, clock)
@@ -343,6 +347,34 @@ test('finalization backs off, stops after three attempts, and retries the same r
   assert.equal(sent.length, 4)
   assert.ok(sent.every(body => JSON.stringify(body) === JSON.stringify(sent[0])))
   assert.equal(env.indexedDB.rows.size, 0)
+})
+
+test('lobby keeps automatic finalization in progress and prevents another user submission until retries finish', async () => {
+  const { ref } = require('vue')
+  const source = fs.readFileSync(path.resolve(__dirname, '../pages/TeamSelection.vue'), 'utf8')
+  const fn = source.match(/async function finishMatch\([\s\S]*?\n}/)[0]
+  let requests = 0, confirmations = 0
+  const context = vm.createContext({
+    game: ref({ participantRole: 'primary', recorderLevel: 'advanced', lifecycleControl: true, halfStatus: 'H2_done' }),
+    roomStatus: ref({ finalizationPending: false, finalizationRetryRequired: false }),
+    lifecycleBusy: ref(false), lifecycleError: ref(''), ensureLobbyHistory: async () => {},
+    askConfirm: async () => { confirmations++; return true },
+    finalizeAdvanced: async () => {
+      requests++
+      context.roomStatus.value.finalizationPending = true
+      if (requests === 1) throw new Error('retrying in background')
+    },
+  })
+  vm.runInContext(transformSync(fn, { loader: 'ts', format: 'cjs' }).code, context)
+  await context.finishMatch()
+  assert.equal(context.game.value.halfStatus, 'final')
+  assert.equal(context.lifecycleError.value, '')
+  await context.finishMatch()
+  assert.equal(requests, 1)
+  assert.equal(confirmations, 1)
+  context.roomStatus.value.finalizationRetryRequired = true
+  await context.finishMatch()
+  assert.equal(requests, 2)
 })
 
 test('finalization validation failure stops immediately and keeps its request for a manual retry', async () => {
@@ -422,16 +454,18 @@ test('previously blocked RAW restore is recovered instead of permanently blockin
   assert.equal(env.indexedDB.rows.size, 0)
 })
 
-function inputPageEnvironment(resumeHalf = '전반') {
+function inputPageEnvironment(resumeHalf = '전반', transport = async () => ({})) {
   const vue = require('vue')
   const text = fs.readFileSync(path.resolve(__dirname, '../pages/DidInput.vue'), 'utf8')
   const script = text.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1]
   const timers = [], watchers = [], sentRecords = []
   const globals = {
     ...vue, onMounted() {}, onUnmounted() {}, onBeforeRouteLeave() {},
+    crypto: require('node:crypto').webcrypto,
     watch: (...args) => { const stop = vue.watch(...args); watchers.push(stop); return stop },
     useRoute: () => ({ query: { matchId: 'm', role: 'assistant', mode: '분석', resumeHalf } }),
-    useBackendApi: () => ({ request: async () => ({}) }),
+    useBackendApi: () => ({ request: transport }),
+    useNuxtApp: () => ({ $db: {} }),
     useMatchDraft: () => ({ saveLocal: async () => true }),
     useReturnNavigation: () => () => {},
     setTimeout: (callback, delay) => { const timer = { callback, delay }; timers.push(timer); return timer },
@@ -439,6 +473,7 @@ function inputPageEnvironment(resumeHalf = '전반') {
     useMatchCollaboration: () => ({
       mergeRemoteRecords: remote => remote, roomStatus: vue.ref(null), markLocalRecords() {}, markLocalCards() {},
       syncStateRecords: async (game, records) => { sentRecords.push(JSON.parse(JSON.stringify(records))); return true },
+      syncSetup: async () => true,
     }),
   }
   const state = load('composables/useMatchState.ts', { useState: (key, factory) => vue.ref(factory()) })
@@ -452,6 +487,7 @@ function inputPageEnvironment(resumeHalf = '전반') {
   game.value.assigned = Object.fromEntries(players.map((p, index) => [index === 10 ? 'gk' : `o${index}`, p.playerId]))
   globals.useMatchState = () => game
   const imports = {
+    'firebase/firestore': { doc: (_db, ...parts) => parts.join('/'), getDoc: async ref => { const data = await transport(ref); return { data: () => data } } },
     '~/utils/didLogic': load('utils/didLogic.ts', {}), '~/utils/formationLayout': formation,
     '~/utils/grass': load('utils/grass.ts', {}), '~/utils/goalCoordinates': load('utils/goalCoordinates.ts', {}),
     '~/utils/card': load('utils/card.ts', {}),
@@ -467,7 +503,9 @@ function inputPageEnvironment(resumeHalf = '전반') {
   const receive = text.match(/applyRecords: \(remoteRecords\) => \{([\s\S]*?)\r?\n    },\r?\n    applyCards/)[1]
   vm.runInContext(`globalThis.receiveRemoteRecords = (remoteRecords) => { const isCurrentSession = () => true; ${receive} }`, context)
   const shots = vm.runInContext('({ clickOuterZone, clickGoalFrame, selectOuterMiss, confirmGoalFrame, applyEdit, cancelEdit, confirmOuterPosition, cancelOuterPosition, pendingOuterResult, pendingShot, editSeconds, stepEditSecond, displayClock, clearPendingEntry })', context)
-  return { ...api, ...shots, game, timers, sentRecords, receive: context.receiveRemoteRecords, tick: vue.nextTick,
+  const subs = vm.runInContext('({ applyInputSetup, editSub, submitSub, cancelEditSub, editingSubIndex, subOutSlot, subInSlot, subMinute, subSecond })', context)
+  const grass = vm.runInContext('({ loadStadiumGrass, grassPattern, grassLines, grassOpen, grassError })', context)
+  return { ...api, ...shots, ...subs, ...grass, game, timers, sentRecords, receive: context.receiveRemoteRecords, tick: vue.nextTick,
     enableSaves: () => vm.runInContext('draftReady = true', context),
     dispose: () => { api.cancelPress(); watchers.forEach(stop => stop()) } }
 }
@@ -734,9 +772,12 @@ test('assistant stays on a historical time and row while live records continue a
     assert.equal(env.game.value.seconds, 1000)
     const pointer = { currentTarget: { getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }) }, clientX: 10, clientY: 20 }
     env.clickPitch(pointer)
+    assert.equal(env.historyPinned.value, false)
+    assert.equal(env.clockSeconds.value, 1100)
+    assert.ok(env.pendingPos.value)
     env.clickAct('P', false)
-    assert.ok(env.records.value.some(r => r.seconds === 21))
-    assert.equal(env.records.value.at(-1).id, 'live')
+    assert.ok(env.records.value.some(r => r.seconds === 1100))
+    assert.equal(env.records.value.at(-1).seconds, 1100)
     await env.followLatestRecords()
     assert.equal(env.historyPinned.value, false)
     assert.equal(env.clockSeconds.value, 1100)
@@ -763,6 +804,118 @@ test('unselected row opens directly on a pen hold, while movement and pointer ca
     env.cancelPress()
     env.endPress('r5', pointer)
     assert.equal(env.editingId.value, 'r3')
+  } finally { env.dispose() }
+})
+
+test('edited row stays selected through live updates and a new pitch position follows its draft before ACT', async () => {
+  const env = inputPageEnvironment()
+  try {
+    const table = { scrollTop: 0, scrollHeight: 1400, clientHeight: 400,
+      querySelector: selector => selector === '.thead' ? { offsetHeight: 40 }
+        : { offsetTop: selector.includes('__draft__') ? 1200 : 400, offsetHeight: 40 } }
+    env.tableEl.value = table
+    env.openEdit('r2')
+    env.applyEdit()
+    await env.tick()
+    await env.tick()
+    await new Promise(setImmediate)
+    assert.equal(env.peekId.value, 'r2')
+    assert.equal(env.historyPinned.value, true)
+    const savedScroll = table.scrollTop
+    env.seconds.value = 1100
+    env.receive([...env.records.value, { ...env.records.value[0], id: 'new-live', seconds: 1100 }])
+    await env.tick()
+    assert.equal(table.scrollTop, savedScroll)
+    assert.equal(env.peekId.value, 'r2')
+    env.clickPitch(shotPointer())
+    await env.tick()
+    await new Promise(setImmediate)
+    assert.equal(env.peekId.value, null)
+    assert.equal(env.historyPinned.value, false)
+    assert.equal(env.clockSeconds.value, 1100)
+    assert.ok(env.pendingPos.value)
+    assert.ok(table.scrollTop > savedScroll)
+    assert.equal(env.records.value.at(-1).id, 'new-live') // No ACT/result has been entered.
+    table.scrollTop = 0
+    env.clickPitch(shotPointer(60, 30)) // A replacement draft keeps the same row count.
+    await env.tick()
+    await new Promise(setImmediate)
+    assert.ok(table.scrollTop > savedScroll)
+  } finally { env.dispose() }
+})
+
+for (const baseline of [true, false]) test(`substitution time edit preserves OUT/IN across a ${baseline ? 'baseline' : 'current'} setup echo`, () => {
+  const env = inputPageEnvironment()
+  try {
+    env.game.value.squads.home.push({ playerId: 'bench', name: 'Bench', no: '99', pos: 'MF' })
+    env.game.value.assigned.b0 = 'bench'
+    const base = { ...env.game.value.assigned }
+    const out = base.o0
+    const sub = { id: 's', half: 'H2', seconds: 1517, outPlayer: out, inPlayer: 'bench' }
+    env.game.value.subs = [sub]
+    env.game.value.assigned = { ...base, o0: 'bench', b0: out }
+    const current = { ...env.game.value.assigned }
+    env.editSub(0)
+    env.applyInputSetup({ formationKey: env.game.value.formationKey, fieldSide: 'left', inputMode: '분석',
+      lineupIsBaseline: baseline, subs: [sub], lineup: Object.entries(baseline ? base : current).map(([slot, playerId]) => ({
+        slot, playerId, type: slot.startsWith('b') ? 'BENCH' : 'START', order: slot === 'gk' ? 0 : Number(slot.slice(1)) + 1,
+      })) })
+    assert.equal(env.game.value.assigned[env.subOutSlot.value], out)
+    assert.equal(env.game.value.assigned[env.subInSlot.value], 'bench')
+    env.subMinute.value = 25
+    env.subSecond.value = 10
+    env.submitSub()
+    assert.equal(env.game.value.subs[0].id, 's')
+    assert.equal(env.game.value.subs[0].outPlayer, out)
+    assert.equal(env.game.value.subs[0].inPlayer, 'bench')
+    assert.equal(env.game.value.subs[0].seconds, 1510)
+    assert.ok(Object.entries(env.game.value.assigned).some(([slot, player]) => !slot.startsWith('b') && player === 'bench'))
+  } finally { env.dispose() }
+})
+
+test('previous substitution ACK preserves the next unsubmitted pair without swapping them', () => {
+  const env = inputPageEnvironment('후반')
+  try {
+    for (const [slot, id] of [['o0', 'haaland'], ['o1', 'semenyo'], ['b0', 'doku'], ['b1', 'ndiaye']]) {
+      env.game.value.assigned[slot] = id
+      env.game.value.squads.home.push({ playerId: id, name: id, no: '90', pos: 'FW' })
+    }
+    const base = { ...env.game.value.assigned }
+    const first = { id: 'first', half: 'H2', seconds: 1473, outPlayer: 'haaland', inPlayer: 'doku' }
+    env.game.value.subs = [first]
+    env.game.value.assigned = { ...base, o0: 'doku', b0: 'haaland' }
+    env.subOutSlot.value = 'o1'
+    env.subInSlot.value = 'b1'
+    env.subMinute.value = 24
+    env.subSecond.value = 36
+    env.applyInputSetup({ formationKey: env.game.value.formationKey, fieldSide: 'left', inputMode: '분석',
+      lineupIsBaseline: true, subs: [first], lineup: Object.entries(base).map(([slot, playerId]) => ({
+        slot, playerId, type: slot.startsWith('b') ? 'BENCH' : 'START', order: slot === 'gk' ? 0 : Number(slot.slice(1)) + 1,
+      })) })
+    assert.equal(env.game.value.assigned[env.subOutSlot.value], 'semenyo')
+    assert.equal(env.game.value.assigned[env.subInSlot.value], 'ndiaye')
+    assert.equal(env.game.value.subs.length, 1)
+    assert.ok(Object.entries(env.game.value.assigned).some(([slot, id]) => !slot.startsWith('b') && id === 'semenyo'))
+    env.submitSub()
+    assert.equal(env.game.value.subs.length, 2)
+    assert.equal(env.game.value.subs[0].outPlayer, 'haaland')
+    assert.equal(env.game.value.subs[0].inPlayer, 'doku')
+    assert.equal(env.game.value.subs[1].outPlayer, 'semenyo')
+    assert.equal(env.game.value.subs[1].inPlayer, 'ndiaye')
+    assert.equal(env.game.value.subs[1].seconds, 1476)
+  } finally { env.dispose() }
+})
+
+test('input reads the manager stadium setting directly without a grass API or writes', async () => {
+  const reads = []
+  const env = inputPageEnvironment('전반', async path => { reads.push(path); return { surface: '3' } })
+  try {
+    env.game.value.matchSnapshot = { stadiumId: 'ground' }
+    await env.loadStadiumGrass()
+    assert.equal(env.grassPattern.value, 1)
+    assert.equal(env.grassLines.value, 11)
+    assert.deepEqual(reads, ['stadiums/ground'])
+    assert.equal(env.game.value.grassLines, 11)
   } finally { env.dispose() }
 })
 
@@ -1905,7 +2058,7 @@ test('both pages retain starter and bench choices when an empty setup arrives', 
     const fn = source.match(/function applyInputSetup\([\s\S]*?\n}/)[0]
     const compiled = transformSync(fn, { loader: 'ts', format: 'cjs' }).code
     const game = { value: { formationKey: '4-3-3', assigned: {}, subs: [], side: 'left', inputMode: '분석' } }
-    const context = vm.createContext({ game, ...formation, HALF_ORDER: { H1: 0, H2: 1 }, appliedSetupRevision: -1,
+    const context = vm.createContext({ game, ...formation, editingSubIndex: { value: null }, subOutSlot: { value: null }, subInSlot: { value: null }, HALF_ORDER: { H1: 0, H2: 1 }, appliedSetupRevision: -1,
       pendingSetupFingerprint: '', setupFingerprint: value => JSON.stringify(value), nextTick: callback => callback() })
     vm.runInContext(compiled, context)
     context.applyInputSetup({ formationKey: '4-3-3', lineup, subs: [], fieldSide: 'left', inputMode: '분석', revision: 1 })

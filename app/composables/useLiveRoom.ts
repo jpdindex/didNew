@@ -268,6 +268,7 @@ export function useLiveRoom() {
       }
       room.status.pending = commands.length
       room.status.finalizationPending = commands.some(item => item.kind === 'finalize')
+      room.status.finalizationRetryRequired = commands.some(canRetryFinalization)
       if (!commands.length) { room.status.phase = 'saved'; room.status.error = ''; return }
       // Prepared entry data is already a durable baseline. Read only when it
       // is unavailable or a transport failure requires recovery.

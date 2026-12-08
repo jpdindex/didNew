@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { doc, getDoc } from 'firebase/firestore'
 import { useInputPreview } from '~/composables/useInputPreview'
 import type { HalfStatus, MatchSnapshot, MatchSquadPlayer, MatchState, SubRecord } from '~/composables/useMatchState'
 import type { Half } from '~/types/schema'
@@ -18,9 +19,8 @@ import {
   orderedOutfieldSlotIds,
 } from '~/utils/formationLayout'
 import {
-  GRASS_LINE_OPTIONS,
-  GRASS_PATTERNS,
   grassBackground,
+  stadiumGrass,
 } from '~/utils/grass'
 
 const route = useRoute()
@@ -1461,6 +1461,7 @@ onMounted(async () => {
   if (game.value.halfStatus === 'ready' && game.value.formationKey && !activeSlot.value && !setupSaved.value) {
     activeSlot.value = firstEmptyLineupSlot()
   }
+  void loadStadiumGrass()
   lobbyClockTimer = setInterval(() => {
     if ((game.value.halfStatus === 'H1' || game.value.halfStatus === 'H2') && game.value.clockStartedAt) {
       game.value.seconds = Math.max(game.value.seconds, Math.floor((Date.now() - game.value.clockStartedAt) / 1000))
@@ -1485,6 +1486,7 @@ onUnmounted(() => {
 })
 
 async function finishMatch() {
+  if (roomStatus.value?.finalizationPending && !roomStatus.value.finalizationRetryRequired) return
   const isBasicPrimary = game.value.participantRole === 'primary' && game.value.recorderLevel === 'basic'
   const confirmed = isBasicPrimary
     ? await askConfirm('기록을 제출하시겠습니까?', '관리자 승인 전까지 RAW로 반영되지 않습니다.', '제출')
@@ -1501,6 +1503,11 @@ async function finishMatch() {
     if (game.value.recorderLevel === 'advanced') await finalizeAdvanced(game.value)
     else if (!await saveDraft(game.value)) throw new Error('최종 Draft를 검증 API에 전달하지 못했습니다.')
   } catch (error) {
+    if (roomStatus.value?.finalizationPending && !roomStatus.value.finalizationRetryRequired) {
+      // The durable request is still retrying in the background.
+      game.value.halfStatus = 'final'
+      return
+    }
     game.value.halfStatus = 'H2_done'
     lifecycleError.value = error instanceof Error ? error.message : '최종 데이터 처리에 실패했습니다.'
     return
@@ -1762,11 +1769,27 @@ function toggleErrorDetail(kind: 'time' | 'player') {
 // 레거시 APK 이미지 7종(p000/p1xx/p2xx)과 동일한 조합. 상세는 app/utils/grass.ts.
 // 여기서 고른 값을 DidInput 으로 넘겨 경기장 배경에 그대로 적용한다.
 const grassOpen = ref(false)
+const grassError = ref('')
+async function loadStadiumGrass() {
+  const gmId = lobbyMatchId
+  if (!gmId) return
+  try {
+    const { $db } = useNuxtApp()
+    const stadiumId = game.value.matchSnapshot?.stadiumId
+      || (await getDoc(doc($db, 'matches', gmId))).data()?.stadiumId
+    if (!stadiumId) return
+    const setting = stadiumGrass((await getDoc(doc($db, 'stadiums', stadiumId))).data()?.surface)
+    if (!isCurrentLobby()) return
+    if (setting) {
+      game.value.grassPattern = setting.pattern
+      game.value.grassLines = setting.lines
+    }
+  } catch { grassError.value = '구장 잔디 설정을 불러오지 못했습니다.' }
+}
 const grassPanelRef = ref<HTMLElement | null>(null)
 const playerPanelRef = ref<HTMLElement | null>(null)
 const grassBg = computed(() => grassBackground(game.value.grassPattern, game.value.grassLines))
 function openGrass() {
-  if (!matchInfoEditable.value) return
   grassOpen.value = !grassOpen.value
 }
 // 잔디 팝업/선수교체 패널 바깥을 누르면 각각 닫는다. 선수교체 토글 버튼도 toolPanel
@@ -2329,24 +2352,11 @@ function undoSub(index: number) {
               </div>
 
               <div v-if="grassOpen" class="grassPop">
-                <div class="popRow">
-                  <span class="popLabel">잔디 패턴(중계화면 왼쪽에서부터)</span>
-                  <div class="popOpts">
-                    <button v-for="g in GRASS_PATTERNS" :key="g.value" class="popBtn"
-                      :class="{ on: game.grassPattern === g.value }" @click="game.grassPattern = g.value">{{ g.label
-                      }}</button>
-                  </div>
-                </div>
-                <div class="popRow">
-                  <span class="popLabel">잔디 라인(하프기준)</span>
-                  <div class="popOpts">
-                    <button v-for="n in GRASS_LINE_OPTIONS" :key="n" class="popBtn"
-                      :class="{ on: game.grassLines === n }" :disabled="game.grassPattern === 0"
-                      @click="game.grassLines = n">{{ n }}줄</button>
-                  </div>
-                </div>
+                <p>구장 잔디는 데이터 관리에서 관리자가 설정합니다.</p>
+                <p>{{ game.grassPattern === 0 ? '패턴 없음' : game.grassPattern === 1 ? '연두–녹색' : '녹색–연두' }}<span v-if="game.grassPattern !== 0"> · {{ game.grassLines }}줄</span></p>
                 <div class="popPreview" :style="{ background: grassBg }" />
-                <button class="popOk" @click="grassOpen = false">확인</button>
+                <p v-if="grassError" role="alert">{{ grassError }}</p>
+                <button class="popOk" @click="grassOpen = false">닫기</button>
               </div>
             </section>
             <section class="startPanel">
@@ -2393,7 +2403,7 @@ function undoSub(index: number) {
                     <button class="editBtn" :class="{ entering: enteringEditHalf === '후반' }" :disabled="lifecycleBusy || !!enteringEditHalf || game.h2Locked"
                       @click="editHalf('후반')"><span v-if="enteringEditHalf === '후반'" class="enterSpinner" />{{ enteringEditHalf === '후반' ? '후반 불러오는 중…' : '후반 수정' }}</button>
                   </div>
-                  <button v-if="game.lifecycleControl && !matchInfoEditMode" class="startBtn" :disabled="lifecycleBusy" @click="finishMatch">{{ game.recorderLevel ===
+                  <button v-if="game.lifecycleControl && !matchInfoEditMode" class="startBtn" :disabled="lifecycleBusy || (roomStatus?.finalizationPending && !roomStatus?.finalizationRetryRequired)" @click="finishMatch">{{ game.recorderLevel ===
                     'basic' ? '제출' : '최종 갱신' }}</button>
                 </div>
               </template>
@@ -2422,7 +2432,8 @@ function undoSub(index: number) {
                     <button class="editBtn" :class="{ entering: enteringEditHalf === '후반' }" :disabled="lifecycleBusy || !!enteringEditHalf"
                       @click="editFinal('후반')"><span v-if="enteringEditHalf === '후반'" class="enterSpinner" />{{ enteringEditHalf === '후반' ? '후반 불러오는 중…' : '후반 수정' }}</button>
                   </div>
-                  <button v-if="!matchInfoEditMode && game.lifecycleControl && game.recorderLevel === 'advanced' && roomStatus?.finalizationPending"
+                  <p v-if="roomStatus?.finalizationPending && !roomStatus?.finalizationRetryRequired" role="status">최종 갱신 중…</p>
+                  <button v-if="!matchInfoEditMode && game.lifecycleControl && game.recorderLevel === 'advanced' && roomStatus?.finalizationRetryRequired"
                     class="startBtn" :disabled="lifecycleBusy" @click="finishMatch">최종 갱신 재시도</button>
                 </div>
               </template>

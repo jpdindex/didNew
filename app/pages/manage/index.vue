@@ -11,6 +11,7 @@ onScopeDispose(unsubscribe)
 
 const inputMenus = [
   { label: '팀 관리', desc: '팀 정보와 엠블럼을 빠르게 등록·수정', to: '/manage/teams', ready: true },
+  { label: '잔디 상태 관리', desc: '등록 팀의 구장별 잔디 색상·줄수 설정', to: '/manage/stadium-grass', ready: true },
   { label: '선수 관리', desc: '선수·등번호·포지션을 한 번에 등록·수정', to: '/manage/players', ready: true },
   { label: '경기 일정 관리', desc: '경기 날짜·팀·리그 일정을 빠르게 등록·수정', to: '/manage/schedules', ready: true },
   { label: '감독 관리', desc: '감독 정보와 소속 팀을 빠르게 등록·수정', to: '/manage/coaches', ready: true }

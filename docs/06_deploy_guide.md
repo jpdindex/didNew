@@ -16,6 +16,8 @@ npm run generate
 
 # 2. Firebase Hosting에 배포
 firebase deploy --only hosting
+
+firebase deploy --only "hosting,firestore:indexes" --project jpd-did --account jpdindex@gmail.com
 ```
 
 ## Firestore 규칙/인덱스가 바뀐 경우

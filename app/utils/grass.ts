@@ -31,6 +31,21 @@ export const GRASS_PATTERNS: { value: GrassPattern; label: string }[] = [
 ]
 export const GRASS_LINE_OPTIONS: GrassLines[] = [9, 10, 11]
 
+// ff_stadium.s_ground is the index in the legacy fieldImageList (p000,
+// p109, p110, p111, p209, p210, p211), not the stripe count itself.
+const LEGACY_GRASS = [
+  [0, 9], [1, 9], [1, 10], [1, 11], [2, 9], [2, 10], [2, 11],
+] as const
+export function stadiumGrass(surface: unknown): { pattern: GrassPattern; lines: GrassLines } | null {
+  if (typeof surface !== 'string' && typeof surface !== 'number') return null
+  if (!/^[0-6]$/.test(String(surface))) return null
+  const [pattern, lines] = LEGACY_GRASS[Number(surface)]!
+  return { pattern, lines }
+}
+export function stadiumGrassCode(pattern: GrassPattern, lines: GrassLines): string {
+  return String(pattern === 0 ? 0 : (pattern === 1 ? 1 : 4) + GRASS_LINE_OPTIONS.indexOf(lines))
+}
+
 /** 페널티 박스 폭(%) — DidInput.vue 의 .boxL/.boxR width 와 같아야 한다 */
 export const PENALTY_BOX_WIDTH = 15.5
 

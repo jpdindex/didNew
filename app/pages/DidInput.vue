@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { doc, getDoc } from 'firebase/firestore'
 import {
   applyResult,
   canBeOwnGoal,
@@ -14,9 +15,8 @@ import {
 } from '~/utils/didLogic'
 import { useInputPreview } from '~/composables/useInputPreview'
 import {
-  GRASS_LINE_OPTIONS,
-  GRASS_PATTERNS,
   grassBackground,
+  stadiumGrass,
   type GrassLines,
   type GrassPattern,
 } from '~/utils/grass'
@@ -71,6 +71,12 @@ function applyInputSetup(setup: InputSetup | null | undefined) {
   if (!setup || !FORMATIONS[setup.formationKey]) return false
   const assigned = assignmentsFromLineup(setup.formationKey, setup.lineup)
   if (!Object.keys(assigned).length) return false
+  // Keep the selected players, rather than their mutable field/bench slots,
+  // when a setup echo arrives while a substitution is being edited.
+  const editIndex = editingSubIndex.value
+  const editId = editIndex === null ? null : game.value.subs[editIndex]?.id
+  const selectedOut = subOutSlot.value ? game.value.assigned[subOutSlot.value] : undefined
+  const selectedIn = subInSlot.value ? game.value.assigned[subInSlot.value] : undefined
   game.value.formationKey = setup.formationKey
   if (setup.fieldSide === 'left' || setup.fieldSide === 'right') game.value.side = setup.fieldSide
   if (setup.lineupIsBaseline) {
@@ -81,6 +87,30 @@ function applyInputSetup(setup: InputSetup | null | undefined) {
         [assigned[outSlot], assigned[inSlot]] = [assigned[inSlot], assigned[outSlot]]
       }
     }
+  }
+  if (editId) {
+    const nextIndex = setup.subs.findIndex(sub => sub.id === editId)
+    if (nextIndex >= 0) {
+      // The shared setup describes the current lineup. The editor needs the
+      // lineup immediately before this substitution, including earlier subs.
+      for (const sub of setup.subs.slice(nextIndex).reverse()) {
+        const outSlot = Object.entries(assigned).find(([, id]) => id === sub.outPlayer)?.[0]
+        const inSlot = Object.entries(assigned).find(([, id]) => id === sub.inPlayer)?.[0]
+        if (outSlot && inSlot) [assigned[outSlot], assigned[inSlot]] = [assigned[inSlot], assigned[outSlot]]
+      }
+      editingSubIndex.value = nextIndex
+      subOutSlot.value = Object.entries(assigned).find(([, id]) => id === selectedOut)?.[0] ?? null
+      subInSlot.value = Object.entries(assigned).find(([, id]) => id === selectedIn)?.[0] ?? null
+    } else {
+      editingSubIndex.value = null
+      subOutSlot.value = null
+      subInSlot.value = null
+    }
+  } else {
+    // An earlier substitution ACK may arrive while the next pair is selected.
+    // Rebind those selections by player; never apply the unsubmitted pair.
+    subOutSlot.value = selectedOut ? Object.entries(assigned).find(([, id]) => id === selectedOut)?.[0] ?? null : null
+    subInSlot.value = selectedIn ? Object.entries(assigned).find(([, id]) => id === selectedIn)?.[0] ?? null : null
   }
   game.value.assigned = assigned
   game.value.subs = setup.subs.map(sub => ({ ...sub }))
@@ -479,6 +509,7 @@ onMounted(async () => {
 
   await nextTick()
   draftReady = true
+  void loadStadiumGrass()
   if (dirtyRecordIds.size) queueDraftSave()
   nextTick(() => {
     if (tableShown.value) {
@@ -1293,6 +1324,9 @@ function applyEdit() {
       if (previous) markRecordDirty(previous.id)
     }
     game.value.records = records.value
+    peekId.value = rec.id
+    historyPinned.value = true
+    anchorSeconds.value = rec.seconds
     // 시간을 앞으로 당기면 그 줄은 위쪽(화면 밖)으로 옮겨가서 사라진 것처럼 보인다.
     // 옮겨간 자리로 표를 스크롤해 바로 확인할 수 있게 한다(No 옆 청록색 점과 함께 보인다).
     scrollRowIntoView(rec.id)
@@ -1304,6 +1338,7 @@ function applyEdit() {
 async function scrollRowIntoView(id: string) {
   await nextTick()
   const table = tableEl.value
+  if (!table || typeof table.querySelector !== 'function') return
   const row = table?.querySelector<HTMLElement>(`[data-row-id="${id}"]`)
   if (!table || !row) return
   // getBoundingClientRect 는 화면 배율(태블릿 맞춤 확대·축소)이 곱해진 값이라 scrollTop 과
@@ -1353,6 +1388,26 @@ const grassLines = ref<GrassLines>(
   [9, 10, 11].includes(queryLines) ? (queryLines as GrassLines) : 10
 )
 const grassOpen = ref(false)
+const grassError = ref('')
+async function loadStadiumGrass() {
+  const gmId = game.value.matchId
+  if (!gmId) return
+  try {
+    const { $db } = useNuxtApp()
+    const stadiumId = game.value.matchSnapshot?.stadiumId
+      || (await getDoc(doc($db, 'matches', gmId))).data()?.stadiumId
+    if (!stadiumId) return
+    const setting = stadiumGrass((await getDoc(doc($db, 'stadiums', stadiumId))).data()?.surface)
+    if (disposed || game.value.matchId !== gmId) return
+    if (setting) {
+      grassPattern.value = setting.pattern
+      grassLines.value = setting.lines
+      game.value.grassPattern = setting.pattern
+      game.value.grassLines = setting.lines
+    }
+  } catch { grassError.value = '구장 잔디 설정을 불러오지 못했습니다.' }
+}
+function toggleGrass() { grassOpen.value = !grassOpen.value }
 // 잔디 팝업은 확인 버튼 말고 바깥 아무 곳을 눌러도 닫힌다(잔디 아이콘 자체는 토글이라 제외).
 const grassWrapRef = ref<HTMLElement | null>(null)
 function closeGrassOnOutside(e: PointerEvent) {
@@ -1959,6 +2014,7 @@ function submitSub() {
   const outSlot = subOutSlot.value
   const inSlot = subInSlot.value
   if (!outSlot || !inSlot) return
+  if (outSlot.startsWith('b') || !inSlot.startsWith('b')) return
   const outPlayer = game.value.assigned[outSlot]
   const inPlayer = game.value.assigned[inSlot]
   if (outPlayer === undefined || inPlayer === undefined) return
@@ -2369,6 +2425,12 @@ function clickPitch(e: MouseEvent) {
   // 경기장을 새로 찍으면 보고 있던(peek) 레코드의 위치/액트 하이라이트는 지운다 —
   // 이제부터는 새 입력을 하는 것이므로 옛 레코드 표시가 계속 남아있으면 안 된다.
   peekId.value = null
+  // A new position starts live input immediately, before ACT/result selection.
+  // Completed-record correction keeps its explicitly chosen historical time.
+  if (!isEditMode) {
+    historyPinned.value = false
+    anchorSeconds.value = null
+  }
   // 결과를 고르지 않은 채 새 위치를 찍으면 대기 중이던 슛 초안은 버려진다(레코드로 남지 않았으므로).
   pendingShot.value = null
   pendingFramePos.value = null
@@ -2379,6 +2441,7 @@ function clickPitch(e: MouseEvent) {
   pendingPos.value = { x, y }
   pendingSeconds.value = clockSeconds.value
   pendingCell.value = nextCell
+  void scrollRowIntoView('__draft__')
   // 연속으로 빠르게 위치를 찍어도 하이라이트 DOM을 새로 만들어
   // zoneFlash 애니메이션이 매번 첫 프레임부터 다시 시작되게 한다.
   flashKey.value += 1
@@ -2886,7 +2949,7 @@ async function finishHalf() {
             <button class="stat" :disabled="!isPrimary && !historyPinned && !editingId" @click="stepSeconds(1)">+1</button>
             <button class="stat" :disabled="!isPrimary && !historyPinned && !editingId" @click="stepSeconds(3)">+3</button>
             <div ref="grassWrapRef" class="grassWrap">
-              <button class="grassIcon" :class="{ on: grassOpen }" title="잔디 패턴" aria-label="잔디 패턴" @click="grassOpen = !grassOpen"><svg
+              <button class="grassIcon" :class="{ on: grassOpen }" title="잔디 패턴" aria-label="잔디 패턴" @click="toggleGrass"><svg
                   class="grassGlyph" viewBox="0 0 28 20" width="32" height="23" aria-hidden="true">
                   <defs>
                     <clipPath id="grassIconClip"><rect x="1" y="1" width="26" height="18" rx="3" /></clipPath>
@@ -2899,22 +2962,11 @@ async function finishHalf() {
                   <circle cx="14" cy="10" r="3.2" fill="none" stroke="rgba(255,255,255,.6)" stroke-width="1" />
                 </svg></button>
               <div v-if="grassOpen" class="grassPop">
-                <div class="popRow">
-                  <span class="popLabel">잔디 패턴(중계화면 왼쪽에서부터)</span>
-                  <div class="popOpts">
-                    <button v-for="g in GRASS_PATTERNS" :key="g.value" class="popBtn"
-                      :class="{ on: grassPattern === g.value }" @click="grassPattern = g.value">{{ g.label }}</button>
-                  </div>
-                </div>
-                <div class="popRow">
-                  <span class="popLabel">잔디 라인(하프기준)</span>
-                  <div class="popOpts">
-                    <button v-for="n in GRASS_LINE_OPTIONS" :key="n" class="popBtn" :class="{ on: grassLines === n }"
-                      :disabled="grassPattern === 0" @click="grassLines = n">{{ n }}줄</button>
-                  </div>
-                </div>
+                <p>구장 잔디는 데이터 관리에서 관리자가 설정합니다.</p>
+                <p>{{ grassPattern === 0 ? '패턴 없음' : grassPattern === 1 ? '연두–녹색' : '녹색–연두' }}<span v-if="grassPattern !== 0"> · {{ grassLines }}줄</span></p>
                 <div class="popPreview" :style="{ background: grassBg }" />
-                <button class="popOk" @click="grassOpen = false">확인</button>
+                <p v-if="grassError" role="alert">{{ grassError }}</p>
+                <button class="popOk" @click="grassOpen = false">닫기</button>
               </div>
             </div>
             <button class="swapIcon" :class="{ on: subOpen }" title="선수 교체" aria-label="선수 교체" @click="openSubPanel"><svg

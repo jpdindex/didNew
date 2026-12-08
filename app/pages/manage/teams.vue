@@ -354,6 +354,8 @@ async function removeCoach(c: CoachContract) {
         <button class="add" @click="openAddTeam">+ 팀 추가</button>
       </header>
 
+
+
       <p v-if="teamsError" class="errBanner">{{ teamsError }}</p>
 
       <div v-if="addTeamOpen" class="addTeamForm">
@@ -610,6 +612,7 @@ async function removeCoach(c: CoachContract) {
           </div>
         </div>
       </section>
+
     </div>
   </div>
 </template>
