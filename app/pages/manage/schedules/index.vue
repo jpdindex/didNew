@@ -9,7 +9,7 @@
 import { collection, deleteField, doc, getDoc, getDocs, orderBy, query, setDoc, Timestamp, type Firestore } from 'firebase/firestore'
 import * as XLSX from 'xlsx'
 import type { MatchDoc, StadiumDoc, TeamDoc, TeamSeasonEntry } from '~/types/schema'
-import { calendarFixture, normalizeCalendarTeam, type CalendarEvent } from '~/utils/calendarFixtures'
+import { calendarFixture, compareCalendarFixture, normalizeCalendarTeam, leagueRoundSerial, type CalendarEvent } from '~/utils/calendarFixtures'
 
 const { $db } = useNuxtApp()
 const db = $db as Firestore
@@ -60,7 +60,7 @@ function stadiumName(id: string) {
 }
 function teamStadiumId(teamId: string) {
   const stadiumId = teams.value.find(t => t.id === teamId)?.stadiumId
-  return stadiumId?.startsWith('UK_') ? stadiumId : undefined
+  return stadiums.value.some(stadium => stadium.id === stadiumId) ? stadiumId : undefined
 }
 function leagueLabel(id: string) {
   return LEAGUES.find(l => l.id === id)?.label ?? id
@@ -305,7 +305,7 @@ const allTeamOptions = computed(() => [...teams.value]
   .sort((a, b) => (a.nameKr || a.name).localeCompare(b.nameKr || b.name, 'ko'))
   .map(team => ({ id: team.id, label: team.nameKr || team.name })))
 const ukStadiums = computed(() => stadiums.value
-  .filter(stadium => stadium.id.startsWith('UK_'))
+  .filter(stadium => selectedLeague.value !== 'EPL' || stadium.id.startsWith('UK_'))
   .sort((a, b) => a.label.localeCompare(b.label, 'en')))
 
 // 대부분 홈팀 구장에서 열리니 홈팀을 고르면 경기장을 자동으로 맞춰준다 — 중립 경기장 등
@@ -323,6 +323,7 @@ function onEditHomeTeamChange() {
 // 하나라도 있으면 거기서 그대로 뽑아 쓴다. 하나도 없으면(그 리그의 첫 경기) 뽑을 데가
 // 없으므로 그때만 담당자가 직접 입력한다.
 const leagueConstant = computed(() => {
+  if (selectedLeague.value === 'LALIGA') return 'LALIGAjpd'
   const existing = matches.value.find(m => m.leagueId === selectedLeague.value)
   return existing ? existing.id.slice(8, -4) : ''
 })
@@ -358,6 +359,9 @@ function validateGmIdFormat(raw: string): string {
   if (y2 !== y1 + 1) return `시즌 앞 4자리(${y1})와 뒤 4자리(${y2})는 연속된 연도여야 합니다 (예: 20262027).`
   const serialPart = id.slice(-4)
   if (!/^\d{4}$/.test(serialPart)) return `gm_id 마지막 4자리는 일련번호(숫자)여야 합니다. 지금: "${serialPart}"`
+  if (selectedLeague.value === 'LALIGA' && (!/^\d{8}LALIGAjpd\d{4}$/.test(id) || Number(serialPart) < 1 || Number(serialPart) > 380)) {
+    return '라리가 gm_id는 시즌 + LALIGAjpd + 0001~0380 형식이어야 합니다.'
+  }
   return ''
 }
 
@@ -380,7 +384,46 @@ interface CalendarScheduleChange {
 }
 const calendarChanges = ref<CalendarScheduleChange[]>([])
 const updatingCalendar = ref(false)
+const updatingCalendarEventId = ref('')
+const calendarUpdateErrors = ref<Record<string, string>>({})
 watch([selectedLeague, selectedSeason], () => { calendarChanges.value = [] })
+
+function compareCalendarEvent(event: CalendarEvent) {
+  const fixture = calendarFixture(event)
+  return compareCalendarFixture(event, resolveCalendarTeam(fixture.homeName), resolveCalendarTeam(fixture.awayName), filteredMatches.value)
+}
+
+async function persistCalendarChange(change: CalendarScheduleChange) {
+  const result = await request<{ date: string; kickoffTime: string }>('/api/v1/calendar-import/schedule-time', {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      gmId: change.match.id, leagueId: change.match.leagueId, seasonId: change.match.seasonId,
+      homeTeamId: change.match.homeTeamId, awayTeamId: change.match.awayTeamId,
+      previousDate: change.previousDate, previousKickoffTime: change.previousKickoffTime || null,
+      date: change.date.replaceAll('.', '-'), kickoffTime: change.kickoffTime,
+    }),
+  })
+  Object.assign(change.match, result)
+  calendarChanges.value = calendarChanges.value.filter(item => item.match.id !== change.match.id)
+}
+
+async function updateCalendarEvent(event: CalendarEvent) {
+  if (updatingCalendar.value || savingEdit.value || saving.value) return
+  const comparison = compareCalendarEvent(event)
+  if (comparison.status !== 'changed') return
+  const match = filteredMatches.value.find(item => item.id === comparison.gmId)
+  if (!match) return
+  const fixture = calendarFixture(event)
+  updatingCalendar.value = true
+  updatingCalendarEventId.value = event.id
+  calendarUpdateErrors.value[event.id] = ''
+  try {
+    await persistCalendarChange({ match, previousDate: comparison.previousDate!, previousKickoffTime: comparison.previousKickoffTime || '',
+      date: fixture.date, kickoffTime: fixture.kickoffTime, selected: true, error: '' })
+    calendarNotice.value = `${teamLabel(match.homeTeamId)} vs ${teamLabel(match.awayTeamId)} 날짜·시간을 수정했습니다. GM_ID와 경기 기록은 유지됩니다.`
+  } catch (e) { calendarUpdateErrors.value[event.id] = e instanceof Error ? e.message : String(e) }
+  finally { updatingCalendar.value = false; updatingCalendarEventId.value = '' }
+}
 
 async function applyCalendarChanges() {
   if (updatingCalendar.value) return
@@ -390,17 +433,7 @@ async function applyCalendarChanges() {
     for (const change of [...calendarChanges.value].filter(item => item.selected)) {
       change.error = ''
       try {
-        const result = await request<{ date: string; kickoffTime: string }>('/api/v1/calendar-import/schedule-time', {
-          method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            gmId: change.match.id, leagueId: change.match.leagueId, seasonId: change.match.seasonId,
-            homeTeamId: change.match.homeTeamId, awayTeamId: change.match.awayTeamId,
-            previousDate: change.previousDate, previousKickoffTime: change.previousKickoffTime || null,
-            date: change.date.replaceAll('.', '-'), kickoffTime: change.kickoffTime,
-          }),
-        })
-        Object.assign(change.match, result)
-        calendarChanges.value = calendarChanges.value.filter(item => item !== change)
+        await persistCalendarChange(change)
         updated++
       } catch (e) { change.error = e instanceof Error ? e.message : String(e) }
     }
@@ -420,13 +453,22 @@ function importCalendarEvents(events: CalendarEvent[]) {
   if (updatingCalendar.value) return
   let skipped = 0
   let ambiguous = 0
+  const numberingErrors: string[] = []
   const changes = new Map<string, CalendarScheduleChange>()
   const conflicts = new Set<string>()
   const added: BulkRow[] = []
   const current = bulkRows.value.filter(isBulkRowStarted)
   const usedSerials = [...current.map(row => Number(row.serial)), Number(nextSerial.value || 1) - 1]
   let serial = Math.max(...usedSerials.filter(Number.isFinite)) + 1
-  for (const event of events) {
+  const occupied = new Set([
+    ...filteredMatches.value.map(match => Number(match.id.slice(-4))),
+    ...current.map(row => Number(gmIdFor(row).slice(-4))),
+  ])
+  const chronologicalEvents = [...events].sort((a, b) => {
+    const left = calendarFixture(a), right = calendarFixture(b)
+    return `${left.date} ${left.kickoffTime || '99:99'}`.localeCompare(`${right.date} ${right.kickoffTime || '99:99'}`) || a.id.localeCompare(b.id)
+  })
+  for (const event of chronologicalEvents) {
     const fixture = calendarFixture(event)
     const homeTeamId = resolveCalendarTeam(fixture.homeName)
     const awayTeamId = resolveCalendarTeam(fixture.awayName)
@@ -451,7 +493,12 @@ function importCalendarEvents(events: CalendarEvent[]) {
       }
       if ([...current, ...added].some(row => row.homeTeamId === homeTeamId && row.awayTeamId === awayTeamId)) { skipped++; continue }
     }
-    const row = makeBulkRow(serial++)
+    let assignedSerial: number
+    try {
+      assignedSerial = ['EPL', 'LALIGA'].includes(selectedLeague.value) ? leagueRoundSerial(Number(fixture.round), occupied) : serial++
+    } catch (e) { numberingErrors.push((e as Error).message); continue }
+    occupied.add(assignedSerial)
+    const row = makeBulkRow(assignedSerial)
     Object.assign(row, {
       date: fixture.date, kickoffTime: fixture.kickoffTime, round: fixture.round,
       homeTeamId, awayTeamId, stadiumId: homeTeamId ? teamStadiumId(homeTeamId) || '' : '',
@@ -467,7 +514,7 @@ function importCalendarEvents(events: CalendarEvent[]) {
     addOpen.value = true
     calendarOpen.value = false
   }
-  calendarNotice.value = `신규 ${added.length}개를 입력 칸에 채웠고, 일정 변경 ${calendarChanges.value.length}개를 찾았습니다.${skipped ? ` 중복·변경 없는 ${skipped}개 제외.` : ''}${ambiguous + conflicts.size ? ` 매칭·일정이 불명확한 ${ambiguous + conflicts.size}개는 수동 확인이 필요합니다.` : ''} 저장·변경 반영 전에 내용을 확인하세요.`
+  calendarNotice.value = `신규 ${added.length}개를 입력 칸에 채웠고, 일정 변경 ${calendarChanges.value.length}개를 찾았습니다.${skipped ? ` 중복·변경 없는 ${skipped}개 제외.` : ''}${ambiguous + conflicts.size ? ` 매칭·일정이 불명확한 ${ambiguous + conflicts.size}개는 수동 확인이 필요합니다.` : ''}${numberingErrors.length ? ` 번호를 배정하지 못한 ${numberingErrors.length}개 제외: ${numberingErrors[0]}` : ''} 저장·변경 반영 전에 내용을 확인하세요.`
 }
 
 interface BulkRow {
@@ -618,6 +665,17 @@ function onBulkHomeTeamChange(row: BulkRow) {
   const stadiumId = teamStadiumId(row.homeTeamId)
   if (stadiumId) row.stadiumId = stadiumId
 }
+function onBulkRoundChange(row: BulkRow) {
+  if (!['EPL', 'LALIGA'].includes(selectedLeague.value) || bulkGmIdOverride.value || !row.round) return
+  const occupied = new Set([
+    ...filteredMatches.value.map(match => Number(match.id.slice(-4))),
+    ...bulkRows.value.filter(other => other !== row && isBulkRowStarted(other)).map(other => Number(gmIdFor(other).slice(-4))),
+  ])
+  try {
+    row.serial = String(leagueRoundSerial(Number(row.round), occupied)).padStart(4, '0')
+    row.error = ''
+  } catch (e) { row.error = (e as Error).message }
+}
 // 한 라운드 여러 경기가 같은 날짜/라운드인 경우가 많은데, 자동으로 아래 전부를 한꺼번에
 // 채우면(값이 없는 칸 전부) 원치 않는 칸까지 같이 채워진다 — 그래서 자동 전파 대신, 버튼을
 // 누른 "그 다음 한 칸"에만 값을 복사한다. 여러 칸에 이어 쓰고 싶으면 그만큼 눌러서 쓴다.
@@ -627,6 +685,7 @@ function fillNextRow(key: number, field: 'date' | 'kickoffTime' | 'round') {
   const value = bulkRows.value[idx]![field]
   if (!value) return
   bulkRows.value[idx + 1]![field] = value
+  if (field === 'round') onBulkRoundChange(bulkRows.value[idx + 1]!)
 }
 function gmIdFor(row: BulkRow): string {
   if (bulkGmIdOverride.value) return row.editableGmId.trim()
@@ -657,6 +716,10 @@ async function submitAdd() {
     const gmId = gmIdFor(row)
     const fmtErr = validateGmIdFormat(gmId)
     if (fmtErr) row.error = fmtErr
+    else if (['EPL', 'LALIGA'].includes(selectedLeague.value) && (!Number.isInteger(Number(row.round)) || Number(row.round) < 1 || Number(row.round) > 38
+      || Number(gmId.slice(-4)) < (Number(row.round) - 1) * 10 + 1 || Number(gmId.slice(-4)) > Number(row.round) * 10)) {
+      row.error = '라운드와 경기 번호 구간이 맞지 않습니다 (예: 23라운드 0221~0230).'
+    }
     else if (!isCompleteMatchDate(row.date)) row.error = '날짜를 YYYY.MM.DD 형식으로 입력하세요.'
     else if (!isValidKickoff(row.kickoffTime)) row.error = '킥오프를 HH:MM 형식으로 입력하세요.'
     else if (!row.stadiumId) row.error = '경기장을 선택하세요.'
@@ -664,7 +727,7 @@ async function submitAdd() {
     else if (!teams.value.some(t => t.id === row.homeTeamId)) row.error = `등록된 홈팀 코드를 찾을 수 없습니다: "${row.homeTeamId}"`
     else if (!teams.value.some(t => t.id === row.awayTeamId)) row.error = `등록된 원정팀 코드를 찾을 수 없습니다: "${row.awayTeamId}"`
     else if (row.homeTeamId === row.awayTeamId) row.error = '홈팀과 원정팀이 같을 수 없습니다.'
-    else if (!ukStadiums.value.some(s => s.id === row.stadiumId)) row.error = `UK_ 경기장 코드를 찾을 수 없습니다: "${row.stadiumId}"`
+    else if (!ukStadiums.value.some(s => s.id === row.stadiumId)) row.error = `경기장 코드를 찾을 수 없습니다: "${row.stadiumId}"`
     else if (gmIds.includes(gmId)) row.error = `이 배치 안에서 gm_id가 중복됩니다: "${gmId}"`
     if (row.error) anyError = true
     gmIds.push(gmId)
@@ -760,7 +823,9 @@ async function submitAdd() {
         <span>{{ loading ? '불러오는 중...' : `${filteredMatches.length}개 경기` }}</span>
       </div>
       <p v-if="seasonError" class="formErrorMsg">{{ seasonError }}</p>
-      <GoogleCalendarImport v-if="calendarOpen" :key="`${selectedLeague}-${selectedSeason}`" @close="calendarOpen = false" @import="importCalendarEvents" />
+      <GoogleCalendarImport v-if="calendarOpen" :key="`${selectedLeague}-${selectedSeason}`" :league-id="selectedLeague" :league-label="leagueLabel(selectedLeague)"
+        :compare-event="compareCalendarEvent" :updating-event-id="updatingCalendarEventId" :updates-disabled="updatingCalendar || savingEdit || saving || !!editingMatchId" :update-errors="calendarUpdateErrors"
+        @close="calendarOpen = false" @import="importCalendarEvents" @update="updateCalendarEvent" />
       <p v-if="calendarNotice" class="warnBanner" role="status">{{ calendarNotice }}</p>
       <section v-if="calendarChanges.length" class="calendarChanges" aria-label="경기 일정 변경 확인">
         <h2>일정 변경 확인 · {{ calendarChanges.length }}개</h2>
@@ -808,7 +873,7 @@ async function submitAdd() {
               <button type="button" class="fillDownBtn" title="다음 칸에 같은 킥오프 복사" @click="fillNextRow(row.key, 'kickoffTime')">↓</button>
             </div>
             <div class="bulkField fillableField">
-              <input v-model="row.round" type="number" min="1">
+              <input :value="row.round" type="number" min="1" @input="row.round = ($event.target as HTMLInputElement).value" @change="onBulkRoundChange(row)">
               <button type="button" class="fillDownBtn" title="다음 칸에 같은 라운드 복사" @click="fillNextRow(row.key, 'round')">↓</button>
             </div>
             <div class="bulkField bulkFieldLg teamField">

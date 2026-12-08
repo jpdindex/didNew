@@ -1,9 +1,21 @@
 <script setup lang="ts">
-import { calendarFixture, type CalendarEvent } from '~/utils/calendarFixtures'
+import { calendarFixture, type CalendarEvent, type CalendarComparison } from '~/utils/calendarFixtures'
 
-const emit = defineEmits<{ import: [events: CalendarEvent[]]; close: [] }>()
+const emit = defineEmits<{ import: [events: CalendarEvent[]]; update: [event: CalendarEvent]; close: [] }>()
+const props = defineProps<{
+  leagueId: string; leagueLabel: string
+  compareEvent: (event: CalendarEvent) => CalendarComparison
+  updatingEventId: string; updatesDisabled: boolean; updateErrors: Record<string, string>
+}>()
 const { request } = useBackendApi()
-const url = ref('https://calendar.google.com/calendar/ical/ff483dd3b2aba6daf453c8693574e2f3f07ef8445a274541b95f3bd97bed6e21%40group.calendar.google.com/public/basic.ics')
+const config = useRuntimeConfig()
+const defaultUrl = computed(() => props.leagueId === 'EPL'
+  ? 'https://calendar.google.com/calendar/ical/ff483dd3b2aba6daf453c8693574e2f3f07ef8445a274541b95f3bd97bed6e21%40group.calendar.google.com/public/basic.ics'
+  : props.leagueId === 'LALIGA' ? String(config.public.laLigaCalendarUrl || '').trim() || 'https://calendar.google.com/calendar/ical/33d4e5093988de90f54fe1e9dac9abf83936dc45c82f63f85edd643ff7832026%40group.calendar.google.com/public/basic.ics' : '')
+const url = useState<string>(`calendar-source-${props.leagueId}`, () => defaultUrl.value)
+// Hot reload can retain an empty state created before the league URL was configured.
+// Fill it when opening the panel without overwriting a non-empty custom address.
+if (!url.value?.trim()) url.value = defaultUrl.value
 const busy = ref(false)
 const error = ref('')
 const notice = ref('')
@@ -25,6 +37,7 @@ watch(roundOptions, options => {
 }, { immediate: true })
 watch(batchRound, () => { selected.value = []; error.value = '' })
 const matchingRoundEvents = computed(() => editableEvents.value.filter(event => eventRoundKey(event) === batchRound.value))
+const comparisonRows = computed(() => matchingRoundEvents.value.map(event => ({ event, comparison: props.compareEvent(event) })))
 const roundIndex = computed(() => roundOptions.value.indexOf(batchRound.value))
 function moveRound(direction: number) {
   const round = roundOptions.value[roundIndex.value + direction]
@@ -66,7 +79,10 @@ async function loadEvents() {
       body: JSON.stringify({ url: url.value.trim(), start: from.value, end: until.value }),
       signal: AbortSignal.timeout(30000),
     })
-    events.value = result.events
+    events.value = result.events.filter(event => {
+      const fixture = calendarFixture(event)
+      return fixture.homeName && fixture.awayName
+    })
     if (!events.value.length) notice.value = '선택한 기간에 공개된 일정이 없습니다. 기간과 캘린더 공개 상태를 확인하세요.'
     if (result.skipped) notice.value += ` 반복 일정 또는 시간대가 불명확한 일정 ${result.skipped}개는 제외했습니다.`
   } catch (e) { error.value = (e as Error).message }
@@ -77,8 +93,9 @@ async function loadEvents() {
 <template>
   <section class="calendarPanel" aria-label="공개 캘린더에서 경기 불러오기">
     <div class="panelTitle"><h2>공개 캘린더에서 불러오기</h2><button :disabled="busy" @click="emit('close')">닫기</button></div>
-    <p>공개된 PL 일정을 영국 현지 시간으로 불러옵니다. 계정 연결 없이 조회하며, 확인 후 저장하세요.</p>
-    <details class="calendarSourceSettings">
+    <p>{{ props.leagueLabel }} 일정을 영국 현지 시간으로 불러옵니다. 계정 연결 없이 조회하며, 확인 후 저장하세요.</p>
+    <p v-if="!url.trim()" class="warning">{{ props.leagueLabel }}의 iCal 공개 주소를 입력하세요.</p>
+    <details class="calendarSourceSettings" :open="!url.trim()">
       <summary>캘린더 주소 확인·변경</summary>
       <label class="urlField">iCal 형식의 공개 주소<input v-model="url" type="url" :disabled="busy" placeholder="https://calendar.google.com/calendar/ical/…/public/basic.ics"></label>
     </details>
@@ -99,11 +116,21 @@ async function loadEvents() {
         <button @click="selected = matchingRoundEvents.map(e => e.id)">현재 라운드 전체 선택</button><button @click="selected = []">선택 해제</button>
       </div>
       <div class="events">
-        <div v-for="event in matchingRoundEvents" :key="event.id" class="event">
+        <div v-for="{ event, comparison } in comparisonRows" :key="event.id" class="event" :class="{ scheduleChanged: comparison.status === 'changed' }">
           <input v-model="selected" type="checkbox" :value="event.id" :aria-label="`${event.summary || '일정'} 선택`">
           <span>{{ calendarFixture(event).date }} {{ calendarFixture(event).kickoffTime || '시간 미정' }}</span>
-          <strong>{{ event.summary || '(제목 없음)' }}</strong>
+          <div class="eventDescription">
+            <strong>{{ event.summary || '(제목 없음)' }}</strong>
+            <small v-if="comparison.status === 'changed'" class="previousSchedule">기존 {{ comparison.previousDate }} {{ comparison.previousKickoffTime || '시간 미정' }} → {{ calendarFixture(event).date }} {{ calendarFixture(event).kickoffTime }}</small>
+            <small v-if="props.updateErrors[event.id]" class="warning" role="alert">{{ props.updateErrors[event.id] }}</small>
+          </div>
           <label class="eventRound">라운드 <input class="roundInput" :value="roundOverrides[event.id] ?? calendarFixture(event).round" inputmode="numeric" maxlength="2" placeholder="미지정" :aria-label="`${event.summary || '일정'} 라운드`" @input="roundOverrides[event.id] = ($event.target as HTMLInputElement).value"></label>
+          <div class="comparisonAction">
+            <button v-if="comparison.status === 'changed'" class="updateSchedule" :disabled="props.updatesDisabled || busy" @click="emit('update', event)">{{ props.updatingEventId === event.id ? '수정 중…' : '수정' }}</button>
+            <small v-else-if="comparison.status === 'registered'" class="registeredSchedule">등록됨</small>
+            <small v-else-if="comparison.status === 'review'" class="warning">{{ comparison.message }}</small>
+            <small v-else>신규</small>
+          </div>
         </div>
       </div>
       <nav class="roundPagination" aria-label="캘린더 라운드 이동">
@@ -119,6 +146,7 @@ async function loadEvents() {
 </template>
 
 <style scoped>
+.eventDescription{flex:1;min-width:0;display:flex;flex-direction:column;gap:6px}.previousSchedule{color:#ffc56b;font-size:12px}.scheduleChanged{background:rgba(240,180,41,.06)}.comparisonAction{width:110px;flex-shrink:0;text-align:center}.registeredSchedule{color:#82bb98}.updateSchedule{border-color:#f0b429;color:#f0b429}
 .selectionActions select{margin-left:8px;background:#202731;color:#eee;border:1px solid #526573;border-radius:4px;padding:9px;color-scheme:dark}.roundPagination{display:flex;align-items:center;justify-content:center;gap:12px;margin:16px 0}.roundPagination button{font-family:inherit;font-size:13px;font-weight:600;line-height:20px}.roundPagination span{min-width:70px;text-align:center;color:#a4c6d4}
 .calendarSourceSettings{color:#a4c6d4}.calendarSourceSettings summary{cursor:pointer;width:fit-content;font-size:12px}.calendarSourceSettings[open] summary{margin-bottom:10px}.calendarSourceSettings input{width:100%;min-width:0;box-sizing:border-box}
 .roundInput{width:68px;box-sizing:border-box;background:#202731;color:#eee;border:1px solid #526573;border-radius:4px;padding:8px}.eventRound{margin-left:auto;display:flex;align-items:center;gap:8px;white-space:nowrap}.event strong{flex:1;min-width:0}
