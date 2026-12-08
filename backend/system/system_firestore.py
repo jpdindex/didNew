@@ -2617,6 +2617,7 @@ class JpdDidData:
         round_from: int | None = None,
         round_to: int | None = None,
         league: str | None = None,
+        season: str | None = None,
     ) -> dict[str, Any]:
         """Aggregate analyst work from the official data: fixtures in ``matches``
         and their final RAW recordings.
@@ -2676,6 +2677,8 @@ class JpdDidData:
         # League options are collected before the league/round filters so the
         # menu keeps listing every league while one is selected.
         league_counts: dict[str, int] = {}
+        # Season options follow the league filter but not the season/round filters.
+        season_counts: dict[str, int] = {}
         for reference, gm_id, side, document, participant_rows in recordings:
             match = matches.get(gm_id)
             if match is None:
@@ -2691,6 +2694,12 @@ class JpdDidData:
             if league_id:
                 league_counts[league_id] = league_counts.get(league_id, 0) + 1
             if league and league_id != league:
+                continue
+
+            season_id = re.sub(r"\D", "", str(match.get("seasonId") or ""))
+            if len(season_id) == 8:
+                season_counts[season_id] = season_counts.get(season_id, 0) + 1
+            if season and season_id != season:
                 continue
 
             raw_round = match.get("round")
@@ -2782,7 +2791,7 @@ class JpdDidData:
                     "name": str(profile.get("name") or profile.get("displayName") or participant["name"]),
                     "level": "basic" if profile.get("level") == "basic" else participant["level"],
                     "matchSides": {}, "teamInputs": 0, "primaryCount": 0, "assistantCount": 0,
-                    "dapTotal": 0, "teams": {}, "recentInputs": [], "latestAt": None,
+                    "dapTotal": 0, "teams": {}, "leagues": {}, "recentInputs": [], "latestAt": None,
                 })
                 # 경기 = 한 경기의 홈·원정 양 팀을 모두 입력한 경우만 1경기로 센다.
                 analyst["matchSides"].setdefault(session["gmId"], set()).add(session["side"])
@@ -2790,6 +2799,8 @@ class JpdDidData:
                 analyst["primaryCount"] += int(participant["role"] == "primary")
                 analyst["assistantCount"] += int(participant["role"] == "assistant")
                 analyst["dapTotal"] += session["dap"]
+                # 리그별 팀 입력 수 (EPL n경기 · 라리가 n경기)
+                analyst["leagues"][session["leagueId"]] = analyst["leagues"].get(session["leagueId"], 0) + 1
                 analyst["teams"][session["teamId"]] = {
                     "teamId": session["teamId"], "teamName": session["teamName"],
                     "count": analyst["teams"].get(session["teamId"], {}).get("count", 0) + 1,
@@ -2827,6 +2838,8 @@ class JpdDidData:
                 "primaryCount": analyst["primaryCount"], "assistantCount": analyst["assistantCount"],
                 "dapTotal": analyst["dapTotal"], "latestAt": analyst["latestAt"],
                 "teams": sorted(analyst["teams"].values(), key=lambda item: (-item["count"], item["teamName"])),
+                "leagues": [{"id": league_id, "count": count}
+                            for league_id, count in sorted(analyst["leagues"].items(), key=lambda item: (-item[1], item[0]))],
                 "topDapInput": top_dap_input,
                 "lowDapInput": low_dap_input,
                 "recentInputs": recent[:8],
@@ -2856,6 +2869,11 @@ class JpdDidData:
             "analysts": rows,
             "rounds": sorted(available_rounds, reverse=True),
             "leagues": league_options,
+            # 20262027 -> "2026-27", newest first.
+            "seasons": [
+                {"id": season_id, "name": f"{season_id[:4]}-{season_id[6:]}", "count": count}
+                for season_id, count in sorted(season_counts.items(), reverse=True)
+            ],
             "generatedAt": utc_now().isoformat(),
         }
 

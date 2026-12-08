@@ -3638,12 +3638,12 @@ button {
 
 .cardRowActions {
   display: flex;
-  gap: 8px;
+  gap: 16px;
   justify-content: flex-end
 }
 
 .cardRowCancel {
-  padding: 5px 8px;
+  padding: 5px 11px;
   border: 1px solid rgba(255, 255, 255, .2);
   border-radius: 4px;
   background: rgba(255, 255, 255, .06);
@@ -3652,7 +3652,7 @@ button {
 }
 
 .cardRowEdit {
-  padding: 5px 8px;
+  padding: 5px 11px;
   border: 1px solid rgba(240, 180, 41, .5);
   border-radius: 4px;
   background: rgba(240, 180, 41, .1);
@@ -3664,7 +3664,7 @@ button {
 .cardHistRow {
   display: grid;
   /* Player 칸이 남는 폭을 다 먹으면 Half/Time/Player 가 왼쪽에 몰려 보이므로 Card 칸과 나눠 갖는다. */
-  grid-template-columns: 48px 54px minmax(0, 1.4fr) minmax(max-content, 1fr) 100px;
+  grid-template-columns: 48px 54px minmax(0, 1.4fr) minmax(max-content, 1fr) 124px;
   align-items: center;
   gap: 8px;
   padding: 6px 10px;
@@ -3739,18 +3739,23 @@ button {
 }
 
 .cardPlayers button strong {
-  font-size: 18px;
+  font-size: 25px;
   line-height: 1;
   font-weight: 900
 }
 
 .cardPlayers button span {
-  font-size: 10px;
+  font-size: 13px;
   color: rgba(255, 255, 255, .65);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   max-width: 100%
+}
+
+/* In/Out 태그는 이름 글자(12px)를 따라 커지지 않게 기존 크기 유지 */
+.cardPlayers button .subDoneTag {
+  font-size: 10px
 }
 
 .cardPlayers button.gk strong {
@@ -3873,7 +3878,7 @@ button {
 .cardPlayers {
   display: grid;
   grid-template-columns: repeat(6, 1fr);
-  grid-auto-rows: 54px;
+  grid-auto-rows: 72px;
   gap: 6px
 }
 
@@ -4653,7 +4658,7 @@ button {
 .trow {
   color: #ddd;
   padding: 4px 10px;
-  font-size: 16px;
+  font-size: 19px;
   font-weight: 500;
   min-height: 42px;
   align-items: center;
@@ -4773,7 +4778,7 @@ button {
   align-items: center;
   justify-content: flex-start;
   gap: 10px;
-  padding-left: 8px;
+  padding-left: 28px;
   min-width: 0;
   overflow: visible
 }
@@ -4794,6 +4799,7 @@ button {
 }
 
 .editColon {
+  margin: 0 8px;
   color: #f0b429;
   font-weight: 900;
   font-size: 18px
@@ -6180,7 +6186,7 @@ section.right h1 {
 }
 
 .subSection+.subSection {
-  border-left: 1px solid rgba(255, 255, 255, .1);
+  border-left: 1px solid rgba(255, 255, 255, .45);
   padding-left: 12px
 }
 
@@ -6310,7 +6316,7 @@ section.right h1 {
 .subHistHead,
 .subHistRow {
   display: grid;
-  grid-template-columns: 60px 64px 1fr 1fr 108px;
+  grid-template-columns: 60px 64px 1fr 1fr 124px;
   align-items: center;
   gap: 8px;
   padding: 4px 10px;
@@ -6341,7 +6347,7 @@ section.right h1 {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
+  gap: 16px;
   white-space: nowrap
 }
 

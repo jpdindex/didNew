@@ -1130,11 +1130,12 @@ def read_analyst_dashboard(
     round_from: int | None = Query(default=None, ge=1, le=99),
     round_to: int | None = Query(default=None, ge=1, le=99),
     league: str | None = Query(default=None, max_length=64),
+    season: str | None = Query(default=None, max_length=16),
     _: RequiredUser = None,
 ) -> dict:
     return JpdDidData().build_analyst_dashboard(
         date_from=date_from, date_to=date_to, level=level, lifecycle=lifecycle,
-        round_from=round_from, round_to=round_to, league=league,
+        round_from=round_from, round_to=round_to, league=league, season=season,
     )
 
 

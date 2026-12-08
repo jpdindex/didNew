@@ -2120,7 +2120,7 @@ function undoSub(index: number) {
             <template v-for="key in kpis" :key="key">
               <div class="kpiRow" :class="{ clickable: isKpiDetailKey(key), open: kpiDetailOpen === key }"
                 @click="toggleKpiDetail(key)">
-                <span>{{ dashboardKpiLoaded[kpiHalf] ? displayedKpis.H[key] : 0 }}{{ isPercentKpi(key) ? '%' : '' }}</span><b>{{ key }}<i v-if="isKpiDetailKey(key)" class="toggleArrow" :class="{ open: kpiDetailOpen === key }">▾</i></b><span>{{ dashboardKpiLoaded[kpiHalf] ? displayedKpis.A[key] : 0 }}{{ isPercentKpi(key) ? '%' : '' }}</span>
+                <span class="kpiVal kpiValH" :class="game.team === 'home' ? 'mine' : 'other'">{{ dashboardKpiLoaded[kpiHalf] ? displayedKpis.H[key] : 0 }}{{ isPercentKpi(key) ? '%' : '' }}</span><b>{{ key }}<i v-if="isKpiDetailKey(key)" class="toggleArrow" :class="{ open: kpiDetailOpen === key }">▾</i></b><span class="kpiVal kpiValA" :class="game.team === 'away' ? 'mine' : 'other'">{{ dashboardKpiLoaded[kpiHalf] ? displayedKpis.A[key] : 0 }}{{ isPercentKpi(key) ? '%' : '' }}</span>
               </div>
               <div v-if="kpiDetailOpen === key" class="errDetail shotDetail">
                 <span v-if="kpiDetailLoading" class="errDetailEmpty">기록 시간 불러오는 중…</span>
@@ -2813,6 +2813,33 @@ button {
 
 .kpiRow.clickable {
   cursor: pointer
+}
+
+/* 위에서 고른 우리 팀(금색 테두리 박스)과 같은 쪽 숫자 열을 금색으로 이어, 어느 열이 우리 팀인지 바로 보이게 한다.
+   칸 전체를 채워 옅은 금색 배경을 깔고, 상대 팀 숫자는 한 톤 낮춘다. */
+.kpiVal {
+  align-self: stretch;
+  justify-self: stretch;
+  display: grid;
+  place-items: center
+}
+
+.kpiVal.mine {
+  background: rgba(240, 180, 41, .06);
+  color: rgba(240, 180, 41, .9);
+  font-weight: 800
+}
+
+.kpiValH.mine {
+  border-radius: 3px 0 0 3px
+}
+
+.kpiValA.mine {
+  border-radius: 0 3px 3px 0
+}
+
+.kpiVal.other {
+  color: rgba(255, 255, 255, .45)
 }
 
 .kpiRow.open {

@@ -56,6 +56,25 @@ def _event_time(half: str | None, seconds: int | None) -> dict[str, Any] | None:
     return {"half": half, "clock": f"{minute:02}:{second:02}", "order": HALF_OFFSETS[half] + seconds}
 
 
+def _kpi_record(record_id: str, record: Any) -> KpiRecord:
+    return KpiRecord(
+        id=record_id, half=record.half, seconds=record.halfSeconds, seq=record.seq,
+        act=record.act, res=record.res, area=record.area, player_id=record.playerId,
+        shoot_pos_x=record.shootPosX, shoot_pos_y=record.shootPosY,
+        shoot_dsp_range=record.shootDspRange, is_shot=record.isShot,
+        created_by=record.createdBy, created_at=record.createdAt.isoformat(),
+        legacy_path_id=record.legacyPathId, legacy_path_type=record.legacyPathType,
+        legacy_path_ttp=record.legacyPathTtp, legacy_flags=record.legacyKpiFlags,
+        bap_reason=record.bapReason,
+    )
+
+
+def _goal_times(records: list[KpiRecord]) -> list[dict[str, Any]]:
+    """Goal times in match order. A side's own goals include the opponent's own goals (player OWN)."""
+    times = (_event_time(record.half, record.seconds) for record in records if record.res == "GOAL")
+    return sorted((time for time in times if time), key=_order)
+
+
 def _order(item: dict[str, Any] | None) -> int:
     return (item or {}).get("order", 0)
 
@@ -105,6 +124,8 @@ class MatchReports:
         match_future = report_reads.submit(self.did.get_match, gm_id)
         records_future = report_reads.submit(self.did.list_records, gm_id, side)
         cards_future = report_reads.submit(self._cards, gm_id, side)
+        opponent_side: Side = "A" if side == "H" else "H"
+        opponent_goals_future = report_reads.submit(self._final_goal_times, gm_id, opponent_side)
         try:
             recording = self.did.get_recording(gm_id, side)
             match = match_future.result()
@@ -167,19 +188,7 @@ class MatchReports:
             key=lambda card: _order(card["time"]),
         )
 
-        kpi_records = reviewed_records(gm_id, side, [
-            KpiRecord(
-                id=record_id, half=record.half, seconds=record.halfSeconds, seq=record.seq,
-                act=record.act, res=record.res, area=record.area, player_id=record.playerId,
-                shoot_pos_x=record.shootPosX, shoot_pos_y=record.shootPosY,
-                shoot_dsp_range=record.shootDspRange, is_shot=record.isShot,
-                created_by=record.createdBy, created_at=record.createdAt.isoformat(),
-                legacy_path_id=record.legacyPathId, legacy_path_type=record.legacyPathType,
-                legacy_path_ttp=record.legacyPathTtp, legacy_flags=record.legacyKpiFlags,
-                bap_reason=record.bapReason,
-            )
-            for record_id, record in records_future.result()
-        ])
+        kpi_records = reviewed_records(gm_id, side, [_kpi_record(record_id, record) for record_id, record in records_future.result()])
         # Attack paths never cross a half, so each half is calculated on its own RAW.
         halves = [half for half in HALF_OFFSETS
                   if half in ("H1", "H2") or any(record.half == half for record in kpi_records)]
@@ -192,6 +201,12 @@ class MatchReports:
             kpi[key]["X"] = sum(record.res == "X" and not record.act for record in scoped)
             kpi[key]["B"] = sum(record.res == "B" and not record.act for record in scoped)
             kpi[key]["ALL"] = kpi[key]["TAP"] + kpi[key]["X"] + kpi[key]["B"]
+
+        # Goal times under the score: this side's reviewed RAW, the other side's only when it is final too.
+        own_goals = _goal_times(kpi_records)
+        opponent_goals = opponent_goals_future.result()
+        goals = {"home": own_goals if side == "H" else opponent_goals,
+                 "away": opponent_goals if side == "H" else own_goals}
 
         pairs = self._substitution_pairs(lineup)
         # Legacy SQL lineups have no field positions, so only new DID input gets a pitch.
@@ -209,6 +224,7 @@ class MatchReports:
             "kickoffTime": match.kickoffTime,
             "stadium": (lambda stadium: stadium.get("name") or stadium.get("nameKr"))(docs["stadiums"].get(match.stadiumId, {})),
             "score": {"home": match.score.home, "away": match.score.away},
+            "goals": goals,
             "home": _team(docs["teams"], match.homeTeamId),
             "away": _team(docs["teams"], match.awayTeamId),
             "team": _team(docs["teams"], team_id),
@@ -224,6 +240,15 @@ class MatchReports:
             "halves": halves,
             "kpi": kpi,
         }
+
+    def _final_goal_times(self, gm_id: str, side: Side) -> list[dict[str, Any]]:
+        """Goal times of one side, or none when that side has no finished analysis."""
+        try:
+            if self.did.get_recording(gm_id, side).status != "final":
+                return []
+        except NotFoundError:
+            return []
+        return _goal_times(reviewed_records(gm_id, side, [_kpi_record(record_id, record) for record_id, record in self.did.list_records(gm_id, side)]))
 
     def _cards(self, gm_id: str, side: Side) -> list[dict[str, Any]]:
         collection = self.db.collection("matches").document(gm_id).collection("recordings").document(side).collection("cards")

@@ -9,6 +9,7 @@ type Report = {
   gmId: string; side: 'H' | 'A'
   league: { id: string; name: string }; season: { id: string; name: string }; round: string
   date: string; kickoffTime: string | null; stadium: string | null; score: { home: number; away: number }
+  goals?: { home: NonNullable<EventTime>[]; away: NonNullable<EventTime>[] }
   home: Team; away: Team; team: Team
   recorders: { name: string; rank: 'main' | 'sub' | 'manager' }[]
   completedAt: string | null
@@ -58,6 +59,13 @@ function dateTimeLabel(value: string) {
   if (Number.isNaN(date.getTime())) return value
   const pad = (part: number) => String(part).padStart(2, '0')
   return `${date.getFullYear()}.${pad(date.getMonth() + 1)}.${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+// 득점 시간은 축구 표기처럼 진행 중인 분으로 — 18:33 → 19'
+function goalMinute(clock: string) { return `${Number(clock.split(':')[0]) + 1}'` }
+// 한 줄에 3골까지 — 그 이상은 다음 줄로 넘긴다(19' 22' 68' / 82')
+function goalLines(goals: NonNullable<EventTime>[]) {
+  const minutes = goals.map(goal => goalMinute(goal.clock))
+  return Array.from({ length: Math.ceil(minutes.length / 3) }, (_, line) => minutes.slice(line * 3, line * 3 + 3).join('  '))
 }
 function timeLabel(time: EventTime) { return time ? `${time.half} ${time.clock}` : '-' }
 function playerLabel(player: PlayerRef | null) { return player ? (player.no ? `${player.no}. ${player.name}` : player.name) : '-' }
@@ -163,9 +171,13 @@ onBeforeUnmount(() => {
           <span v-else class="crestEmpty" aria-hidden="true" />
         </div>
         <div class="result">
-          <strong>{{ report.score.home }}<i>:</i>{{ report.score.away }}</strong>
-          <span>{{ dateLabel(report.date) }}<template v-if="report.kickoffTime">&nbsp;&nbsp;{{ report.kickoffTime }}</template></span>
+          <span>{{ dateLabel(report.date) }}<template v-if="report.kickoffTime">&nbsp;&nbsp;{{ report.kickoffTime }}<template v-if="report.league.id === 'EPL'"> UK</template></template></span>
           <span v-if="report.stadium">{{ report.stadium }}</span>
+          <strong>{{ report.score.home }}<i>:</i>{{ report.score.away }}</strong>
+          <div v-if="report.goals?.home.length || report.goals?.away.length" class="goalTimes" aria-label="Goal times">
+            <ul><li v-for="(line, index) in goalLines(report.goals!.home)" :key="index">{{ line }}</li></ul>
+            <ul><li v-for="(line, index) in goalLines(report.goals!.away)" :key="index">{{ line }}</li></ul>
+          </div>
         </div>
         <div class="club away" :class="{ mine: report.side === 'A' }">
           <img v-if="report.away.crestUrl && !brokenCrests.has(report.away.crestUrl)" :src="report.away.crestUrl" alt="" @error="brokenCrests.add(report.away.crestUrl)">
@@ -283,6 +295,13 @@ onBeforeUnmount(() => {
 .result strong { display: flex; align-items: center; gap: 12px; font-size: 34px; line-height: 1.1; font-variant-numeric: tabular-nums; }
 .result i { color: #9aa5b1; font-size: 26px; font-style: normal; }
 .result span { color: #5b6878; font-size: 12px; font-weight: 650; }
+/* 득점 시간 — 홈은 왼쪽 점수 아래(오른쪽 정렬), 원정은 오른쪽 점수 아래(왼쪽 정렬) */
+/* 두 칸을 스코어 칸 폭의 정확히 절반씩으로 고정 — 한쪽 골이 많아도 가운데(콜론) 경계를 넘지 않는다 */
+.goalTimes { justify-self: stretch; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; margin-bottom: 4px; color: #5b6878; font-size: 11px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.goalTimes ul { margin: 0; padding: 0; list-style: none; }
+.goalTimes li { overflow: hidden; white-space: pre; text-overflow: clip; }
+.goalTimes ul:first-child { text-align: right; }
+.goalTimes ul:last-child { text-align: left; }
 .facts { display: grid; grid-template-columns: minmax(0, 1fr); gap: 28px; align-items: start; padding: 10px 0 16px; border-bottom: 1px solid #d7dde4; }
 .facts.withPitch { grid-template-columns: minmax(0, 1fr) 340px; }
 .factColumn { min-width: 0; }

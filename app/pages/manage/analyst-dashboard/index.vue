@@ -30,6 +30,7 @@ type Analyst = {
   dapTotal: number
   latestAt: string | null
   teams: TeamCount[]
+  leagues?: { id: string; count: number }[]
   topDapInput: AnalystInput | null
   lowDapInput?: AnalystInput | null
   recentInputs: AnalystInput[]
@@ -39,6 +40,7 @@ type Dashboard = {
   analysts: Analyst[]
   rounds?: number[]
   leagues?: { id: string; name: string; count: number }[]
+  seasons?: { id: string; name: string; count: number }[]
   generatedAt: string
 }
 
@@ -53,6 +55,7 @@ const dateFrom = ref('')
 const dateTo = ref('')
 const level = ref<'all' | AnalystLevel>('all')
 const league = ref<string>('all')
+const season = ref<string>('all')
 const round = ref<string>('all')
 
 const lifecycleLabels: Record<Lifecycle, string> = {
@@ -73,6 +76,35 @@ const leagueOptions = computed(() => {
     if (!options.some(option => option.value === id)) options.push({ value: id, label: leagueName(id) })
   }
   return options
+})
+
+// 선택된 시즌은 목록이 바뀌어도 메뉴에 남겨 둔다. 20262027 -> 2026-27
+function seasonName(id: string) {
+  return id.length === 8 ? `${id.slice(0, 4)}-${id.slice(6)}` : id
+}
+const seasonOptions = computed(() => {
+  const options = [{ value: 'all', label: '전체 시즌' }, ...(data.value?.seasons ?? []).map(item => ({ value: item.id, label: item.name }))]
+  if (season.value !== 'all' && !options.some(option => option.value === season.value)) {
+    options.push({ value: season.value, label: seasonName(season.value) })
+  }
+  return options
+})
+
+// 리그별 팀 입력 막대. EPL·라리가는 0이어도 항상 보여 주고, 다른 리그는 들어오는 대로 뒤에 붙는다.
+const leagueColors: Record<string, string> = { EPL: 'var(--gold)', LALIGA: 'var(--cyan)' }
+const extraLeagueColors = ['#9b8cff', '#6ff0a6', '#ff8a65', '#f06fb4']
+const selectedLeagueCounts = computed(() => {
+  const counts = new Map((selectedAnalyst.value?.leagues ?? []).map(item => [item.id, item.count]))
+  for (const id of ['EPL', ...fixedLeagues]) if (!counts.has(id)) counts.set(id, 0)
+  const total = [...counts.values()].reduce((sum, count) => sum + count, 0)
+  let extra = 0
+  return [...counts].map(([id, count]) => ({
+    id,
+    name: leagueName(id),
+    count,
+    share: total ? (count / total) * 100 : 0,
+    color: leagueColors[id] ?? extraLeagueColors[extra++ % extraLeagueColors.length],
+  }))
 })
 
 const leagueNames = ref<Record<string, string>>({})
@@ -98,7 +130,7 @@ const analysts = computed(() => {
   const keyword = search.value.trim().toLocaleLowerCase()
   const rows = data.value?.analysts ?? []
   if (!keyword) return rows
-  return rows.filter(analyst => `${analyst.name} ${analyst.uid} ${analyst.teams.map(team => team.teamName).join(' ')}`.toLocaleLowerCase().includes(keyword))
+  return rows.filter(analyst => `${analyst.name} ${analyst.uid}`.toLocaleLowerCase().includes(keyword))
 })
 
 const searchBox = ref<HTMLElement | null>(null)
@@ -110,30 +142,9 @@ const analystSuggestions = computed(() => {
   return keyword ? rows.filter(row => `${row.name} ${row.uid}`.toLocaleLowerCase().includes(keyword)) : rows
 })
 
-const teamSuggestions = computed(() => {
-  const keyword = search.value.trim().toLocaleLowerCase()
-  const teams = new Map<string, { name: string; analysts: number; count: number }>()
-  for (const analyst of data.value?.analysts ?? []) {
-    for (const team of analyst.teams) {
-      const entry = teams.get(team.teamName) ?? { name: team.teamName, analysts: 0, count: 0 }
-      entry.analysts += 1
-      entry.count += team.count
-      teams.set(team.teamName, entry)
-    }
-  }
-  return [...teams.values()]
-    .filter(team => !keyword || team.name.toLocaleLowerCase().includes(keyword))
-    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'ko'))
-})
-
 function pickAnalyst(analyst: Analyst) {
   search.value = analyst.name
   selectedUid.value = analyst.uid
-  searchOpen.value = false
-}
-
-function pickTeam(name: string) {
-  search.value = name
   searchOpen.value = false
 }
 
@@ -272,17 +283,10 @@ const selectedStats = computed(() => {
   const analyst = selectedAnalyst.value
   if (!analyst) return []
   return [
-    { label: '팀 입력', value: formatNumber(analyst.teamInputs) },
+    { label: '팀 입력', value: formatNumber(analyst.teamInputs), roles: { primary: analyst.primaryCount, assistant: analyst.assistantCount } },
     { label: '총 DAP', value: formatNumber(analyst.dapTotal), accent: true },
     { label: 'DAP 평균', value: average(analyst.dapTotal, analyst.teamInputs, 0) },
   ]
-})
-
-const selectedRoleShare = computed(() => {
-  const analyst = selectedAnalyst.value
-  if (!analyst) return 0
-  const total = analyst.primaryCount + analyst.assistantCount
-  return total ? Math.round((analyst.primaryCount / total) * 100) : 0
 })
 
 const selectedTeamMax = computed(() => Math.max(1, ...(selectedAnalyst.value?.teams.map(team => team.count) ?? [])))
@@ -309,8 +313,10 @@ function formatDate(value: string | null) {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleDateString('ko-KR', { month: 'short', day: 'numeric' })
 }
 
-function inputDate(value: string) {
-  return value.length === 8 ? `${value.slice(4, 6)}.${value.slice(6, 8)}` : '-'
+// 최고·최저 DAP·최근 참여 경기 — YY.MM.DD · 라운드
+function inputDateRound(input: AnalystInput) {
+  const date = input.date.length === 8 ? `${input.date.slice(2, 4)}.${input.date.slice(4, 6)}.${input.date.slice(6, 8)}` : '-'
+  return `${date} · ${input.round ?? '-'}R`
 }
 
 function toDateInput(date: Date) {
@@ -354,11 +360,15 @@ function selectAnalyst(analyst: Analyst) {
 
 /** 현재 선택된 기간/라운드 조건을 사람이 읽을 수 있게 */
 function currentFilterLabel() {
-  const leaguePart = league.value !== 'all' ? `${leagueName(league.value)} · ` : ''
+  const scope = [
+    ...(league.value !== 'all' ? [leagueName(league.value)] : []),
+    ...(season.value !== 'all' ? [seasonName(season.value)] : []),
+  ]
+  const leaguePart = scope.length ? `${scope.join(' · ')} · ` : ''
   if (round.value !== 'all') return `${leaguePart}${round.value}R`
   if (period.value === 'month') return `${leaguePart}이번 달`
   if (period.value === 'custom') return leaguePart + ([dateFrom.value, dateTo.value].filter(Boolean).map(v => v.slice(5).replace('-', '.')).join(' ~ ') || '기간 지정')
-  return league.value !== 'all' ? leagueName(league.value) : '전체 기간'
+  return scope.length ? scope.join(' · ') : '전체 기간'
 }
 const pendingLabel = ref('')
 const appliedLabel = ref('')
@@ -378,6 +388,7 @@ async function load() {
     if (dateTo.value.trim()) params.set('date_to', dateTo.value.trim())
     if (level.value !== 'all') params.set('level', level.value)
     if (league.value !== 'all') params.set('league', league.value)
+    if (season.value !== 'all') params.set('season', season.value)
     if (round.value !== 'all') {
       params.set('round_from', round.value)
       params.set('round_to', round.value)
@@ -410,6 +421,7 @@ function resetFilters() {
   dateTo.value = ''
   level.value = 'all'
   league.value = 'all'
+  season.value = 'all'
   round.value = 'all'
   search.value = ''
   load()
@@ -445,6 +457,7 @@ onMounted(load)
           >{{ option.label }}</button>
         </div>
         <SelectMenu v-model="league" :options="leagueOptions" width="148px" aria-label="리그" :class="{ roundActive: league !== 'all' }" @change="load" />
+        <SelectMenu v-model="season" :options="seasonOptions" width="128px" aria-label="시즌" :class="{ roundActive: season !== 'all' }" @change="load" />
         <SelectMenu v-model="round" :options="roundOptions" width="112px" aria-label="라운드" :class="{ roundActive: round !== 'all' }" @change="onRoundChange" />
         <SelectMenu v-model="level" :options="levelOptions" aria-label="등급" @change="load" />
         <div ref="searchBox" class="searchBox" :class="{ open: searchOpen }">
@@ -453,7 +466,7 @@ onMounted(load)
             v-model.trim="search"
             class="searchInput"
             type="text"
-            placeholder="분석관·팀 검색"
+            placeholder="분석관 검색"
             role="combobox"
             aria-autocomplete="list"
             :aria-expanded="searchOpen"
@@ -470,17 +483,9 @@ onMounted(load)
               <p class="suggestGroup">분석관 <span>{{ analystSuggestions.length }}</span></p>
               <button v-for="analyst in analystSuggestions" :key="analyst.uid" type="button" role="option" class="suggestItem" @click="pickAnalyst(analyst)">
                 <span class="suggestMain">{{ analyst.name }}</span>
-                <span class="suggestSub">{{ analyst.teams[0]?.teamName ?? '-' }} · DAP {{ formatNumber(analyst.dapTotal) }}</span>
               </button>
             </template>
-            <template v-if="teamSuggestions.length">
-              <p class="suggestGroup">팀 <span>{{ teamSuggestions.length }}</span></p>
-              <button v-for="team in teamSuggestions" :key="team.name" type="button" role="option" class="suggestItem" @click="pickTeam(team.name)">
-                <span class="suggestMain">{{ team.name }}</span>
-                <span class="suggestSub">분석관 {{ team.analysts }}명 · {{ team.count }}회</span>
-              </button>
-            </template>
-            <p v-if="!analystSuggestions.length && !teamSuggestions.length" class="suggestEmpty">일치하는 분석관이나 팀이 없습니다.</p>
+            <p v-if="!analystSuggestions.length" class="suggestEmpty">일치하는 분석관이 없습니다.</p>
           </div>
         </div>
         <button class="resetBtn" type="button" @click="resetFilters">초기화</button>
@@ -563,26 +568,35 @@ onMounted(load)
             <div class="statGrid">
               <div v-for="stat in selectedStats" :key="stat.label" class="stat" :class="{ accent: stat.accent }">
                 <span>{{ stat.label }}</span><strong>{{ stat.value }}</strong>
+                <!-- 주·부 분석관 횟수는 막대 대신 숫자로 -->
+                <small v-if="stat.roles" class="statRoles">
+                  <em class="primary">주 <b>{{ stat.roles.primary }}</b></em>
+                  <em class="assistant" :class="{ zero: !stat.roles.assistant }">부 <b>{{ stat.roles.assistant }}</b></em>
+                </small>
               </div>
             </div>
 
-            <div class="roleBlock">
-              <div class="roleLabels">
-                <span><i class="dot primary" />주 분석관 <b>{{ selectedAnalyst.primaryCount }}</b></span>
-                <span><i class="dot assistant" />부 분석관 <b>{{ selectedAnalyst.assistantCount }}</b></span>
+            <!-- 팀 입력을 리그별로 나눈 막대 -->
+            <div class="leagueBlock">
+              <div class="leagueLabels">
+                <span v-for="item in selectedLeagueCounts" :key="item.id" :class="{ zero: !item.count }">
+                  <i class="dot" :style="{ background: item.color }" />{{ item.name }} <b>{{ item.count }}</b>
+                </span>
               </div>
-              <div class="meter"><i class="primary" :style="{ width: `${selectedRoleShare}%` }" /><i class="assistant" :style="{ width: `${100 - selectedRoleShare}%` }" /></div>
+              <div class="meter">
+                <i v-for="item in selectedLeagueCounts" :key="item.id" :style="{ width: `${item.share}%`, '--c': item.color }" />
+              </div>
             </div>
 
             <section v-if="selectedAnalyst.topDapInput" class="dapRange">
               <div class="dapExtreme high">
                 <span>최고 DAP</span>
-                <b>{{ selectedAnalyst.topDapInput.teamName }} <i>vs</i> {{ selectedAnalyst.topDapInput.opponentName }}<small>{{ inputDate(selectedAnalyst.topDapInput.date) }}</small></b>
+                <b>{{ selectedAnalyst.topDapInput.teamName }} <i>vs</i> <em>{{ selectedAnalyst.topDapInput.opponentName }}</em><small>{{ inputDateRound(selectedAnalyst.topDapInput) }}</small></b>
                 <strong>{{ formatNumber(selectedAnalyst.topDapInput.dap) }}</strong>
               </div>
               <div v-if="selectedAnalyst.lowDapInput" class="dapExtreme low">
                 <span>최저 DAP</span>
-                <b>{{ selectedAnalyst.lowDapInput.teamName }} <i>vs</i> {{ selectedAnalyst.lowDapInput.opponentName }}<small>{{ inputDate(selectedAnalyst.lowDapInput.date) }}</small></b>
+                <b>{{ selectedAnalyst.lowDapInput.teamName }} <i>vs</i> <em>{{ selectedAnalyst.lowDapInput.opponentName }}</em><small>{{ inputDateRound(selectedAnalyst.lowDapInput) }}</small></b>
                 <strong>{{ formatNumber(selectedAnalyst.lowDapInput.dap) }}</strong>
               </div>
             </section>
@@ -606,7 +620,7 @@ onMounted(load)
               <p v-if="!selectedAnalyst.recentInputs.length" class="recentEmpty">참여 기록이 없습니다.</p>
               <div class="recentList">
                 <div v-for="input in selectedAnalyst.recentInputs" :key="`${input.gmId}_${input.side}_${input.role}`" class="recentRow">
-                  <span class="recentDate">{{ inputDate(input.date) }} · {{ input.round ?? '-' }}R</span>
+                  <span class="recentDate">{{ inputDateRound(input) }}</span>
                   <span class="recentMatch">
                     <!-- 점수는 담당 팀 쪽을 먼저 적어 팀명 순서와 맞춘다. -->
                     <b><span class="recentOwn">{{ input.teamName }}</span> <span class="recentScore">{{ input.side === 'A' ? input.score.away : input.score.home }}:{{ input.side === 'A' ? input.score.home : input.score.away }}</span> {{ input.opponentName }}</b>
@@ -688,7 +702,6 @@ onMounted(load)
 .suggestItem:active { background: rgba(57,208,245,.18); }
 @media (hover: hover) { .suggestItem:hover { background: rgba(57,208,245,.08); } .clearBtn:hover, .caretBtn:hover { color: var(--text); } }
 .suggestMain { overflow: hidden; font-size: 13px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
-.suggestSub { flex: none; color: var(--faint); font-size: 12px; font-variant-numeric: tabular-nums; }
 .suggestEmpty { margin: 0; padding: 18px 10px; color: var(--muted); font-size: 13px; text-align: center; }
 .loadBar { flex: none; position: relative; height: 2px; margin: -6px 0 10px; overflow: hidden; background: transparent; }
 .loadBar.on { background: rgba(57,208,245,.12); }
@@ -805,16 +818,21 @@ onMounted(load)
 .stat.accent { border-color: rgba(255,194,61,.35); background: rgba(255,194,61,.06); }
 .stat.accent span { color: var(--gold); }
 .stat.accent strong { color: var(--gold); }
-.roleBlock { padding: 14px 18px 0; }
-.roleLabels { display: flex; justify-content: space-between; margin-bottom: 8px; color: var(--muted); font-size: 12px; }
-.roleLabels b { margin-left: 4px; color: var(--text); font-variant-numeric: tabular-nums; }
+.statRoles { display: flex; gap: 8px; color: var(--muted); font-size: 11px; font-weight: 700; }
+.statRoles em { padding: 1px 6px; border-radius: 2px; font-style: normal; white-space: nowrap; }
+/* 리그 막대 색(금색·하늘색)과 겹치지 않게 주·부는 흰색 계열 명암으로 구분 */
+.statRoles em.primary { background: rgba(232,242,248,.9); color: #08121c; }
+.statRoles em.assistant { box-shadow: inset 0 0 0 1px rgba(232,242,248,.35); color: var(--text); }
+.statRoles b { margin-left: 2px; font-variant-numeric: tabular-nums; }
+.statRoles em.zero { opacity: .45; }
+.leagueBlock { padding: 14px 18px 0; }
+.leagueLabels { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-bottom: 8px; color: var(--muted); font-size: 12px; }
+.leagueLabels span { white-space: nowrap; }
+.leagueLabels span.zero { opacity: .5; }
+.leagueLabels b { margin-left: 4px; color: var(--text); font-variant-numeric: tabular-nums; }
 .dot { display: inline-block; width: 8px; height: 8px; margin-right: 6px; vertical-align: 0; }
-.dot.primary { background: var(--gold); }
-.dot.assistant { background: var(--cyan); }
 .meter { display: flex; height: 8px; overflow: hidden; background: repeating-linear-gradient(90deg, rgba(57,208,245,.1) 0 7px, transparent 7px 9px); }
-.meter i { height: 100%; }
-.meter .primary { background: repeating-linear-gradient(90deg, var(--gold) 0 7px, transparent 7px 9px); }
-.meter .assistant { background: repeating-linear-gradient(90deg, var(--cyan) 0 7px, transparent 7px 9px); }
+.meter i { height: 100%; background: repeating-linear-gradient(90deg, var(--c) 0 7px, transparent 7px 9px); }
 .dapRange { display: grid; gap: 6px; margin: 16px 18px 0; }
 .dapExtreme { display: grid; grid-template-columns: 52px minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 11px 14px; border-left: 3px solid transparent; }
 .dapExtreme.high { border-left-color: var(--gold); background: linear-gradient(90deg, rgba(255,194,61,.16), rgba(255,194,61,.03)); }
@@ -824,6 +842,8 @@ onMounted(load)
 .dapExtreme.low span, .dapExtreme.low strong { color: rgba(206,232,246,.7); }
 .dapExtreme b { overflow: hidden; font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
 .dapExtreme i { color: var(--faint); font-style: normal; font-weight: 400; }
+/* 내가 입력한 팀이 아닌 상대 팀 이름은 작게 */
+.dapExtreme em { font-size: 9px; font-style: normal; }
 .dapExtreme small { margin-left: 6px; color: var(--faint); font-size: 11px; font-weight: 600; }
 .dapExtreme strong { font-size: 17px; font-variant-numeric: tabular-nums; }
 .detailSection { margin-top: 18px; padding: 0 18px; }
