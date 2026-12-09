@@ -699,9 +699,9 @@ function onCancel() {
                 @keydown.enter="selectMatch(m.id)"
               >
               <div class="time">
-                <div class="t">{{ m.time || '시간 미정' }}</div>
+                <div class="kickoff">{{ m.time || '시간 미정' }}</div>
                 <div class="timeRow">
-                  <div class="competition">{{ m.league }}</div>
+                  <div class="competition" :class="`league-${m.league.toLowerCase()}`">{{ m.league }}</div>
                   <div class="roundBadge">{{ m.round }}</div>
                 </div>
                 <div class="stadium"><span v-for="(line, lineIndex) in stadiumLines(m.stadium)" :key="lineIndex">{{ line }}</span></div>
@@ -739,8 +739,7 @@ function onCancel() {
                 <div class="mid">
                   <div class="score" :aria-label="`스코어 ${m.score.home} 대 ${m.score.away}`">
                     <span>{{ m.score.home }}</span><span class="scoreDivider">:</span><span>{{ m.score.away }}</span>
-                  </div>
-                </div>
+                  </div>                </div>
               </div>
               </div>
 
@@ -1030,9 +1029,11 @@ function onCancel() {
 }
 .time { display: grid; gap: 7px; align-content: center; min-width: 0; }
 .timeRow { display: flex; align-items: center; gap: 8px; }
-.time .t { color: rgba(255,255,255,.94); font-size: 22px; font-weight: 800; font-variant-numeric: tabular-nums; }
-.roundBadge { color: rgba(255,255,255,.62); font-size: 13px; font-weight: 750; }
-.competition { color: #76d7e8; font-size: 13px; font-weight: 750; }
+.kickoff { color: rgba(255,255,255,.72); font-size: 15px; font-weight: 800; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.roundBadge { color: rgba(255,255,255,.62); font-size: 17px; font-weight: 750; }
+.competition { color: #76d7e8; font-size: 18px; font-weight: 800; }
+.competition.league-epl { color: #76d7e8; }
+.competition.league-laliga { color: #ff9a62; }
 .stadium { color: rgba(255,255,255,.5); font-size: 11.5px; line-height: 1.35; word-break: keep-all; }
 .stadium span { display: block; }
 .vs {

@@ -29,7 +29,15 @@ service cloud.firestore {
     }
 
     // Signed-in analysts still need fixture and roster reference data.
-    match /matches/{matchId} { allow read: if signedIn(); allow write: if manager(); }
+    // 분석관은 대기방·입력 화면에서 이 경기 한정 잔디(grassSurface*)만 바꿀 수 있다.
+    // 구장 기본 잔디(stadiums.surface)는 관리자만 바꾼다.
+    match /matches/{matchId} {
+      allow read: if signedIn();
+      allow write: if manager();
+      allow update: if signedIn()
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['grassSurface', 'grassSurfaceBy', 'grassSurfaceAt']);
+    }
     match /matches/{matchId}/inputSnapshots/{document=**} { allow read: if signedIn(); }
     match /players/{document=**} { allow read: if signedIn(); allow write: if manager(); }
     match /teams/{document=**} { allow read: if signedIn(); allow write: if manager(); }

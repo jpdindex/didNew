@@ -914,8 +914,23 @@ test('input reads the manager stadium setting directly without a grass API or wr
     await env.loadStadiumGrass()
     assert.equal(env.grassPattern.value, 1)
     assert.equal(env.grassLines.value, 11)
-    assert.deepEqual(reads, ['stadiums/ground'])
+    assert.deepEqual(reads, ['matches/m', 'stadiums/ground'])
     assert.equal(env.game.value.grassLines, 11)
+  } finally { env.dispose() }
+})
+
+test('input prefers the per-match grass over the stadium setting', async () => {
+  const reads = []
+  const env = inputPageEnvironment('전반', async path => {
+    reads.push(path)
+    return path.startsWith('matches/') ? { grassSurface: '5' } : { surface: '3' }
+  })
+  try {
+    env.game.value.matchSnapshot = { stadiumId: 'ground' }
+    await env.loadStadiumGrass()
+    assert.equal(env.grassPattern.value, 2)
+    assert.equal(env.grassLines.value, 10)
+    assert.deepEqual(reads, ['matches/m'])
   } finally { env.dispose() }
 })
 

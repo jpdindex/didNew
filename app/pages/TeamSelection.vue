@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { doc, getDoc } from 'firebase/firestore'
+import { Timestamp, deleteField, doc, getDoc, updateDoc } from 'firebase/firestore'
 import { useInputPreview } from '~/composables/useInputPreview'
 import type { HalfStatus, MatchSnapshot, MatchSquadPlayer, MatchState, SubRecord } from '~/composables/useMatchState'
 import type { Half } from '~/types/schema'
@@ -19,8 +19,15 @@ import {
   orderedOutfieldSlotIds,
 } from '~/utils/formationLayout'
 import {
+  GRASS_LINE_OPTIONS,
+  GRASS_PATTERNS,
+  type GrassLines,
+  type GrassPattern,
   grassBackground,
+  grassLabel,
+  matchGrassOverride,
   stadiumGrass,
+  stadiumGrassCode,
 } from '~/utils/grass'
 
 const route = useRoute()
@@ -1770,27 +1777,75 @@ function toggleErrorDetail(kind: 'time' | 'player') {
 // 여기서 고른 값을 DidInput 으로 넘겨 경기장 배경에 그대로 적용한다.
 const grassOpen = ref(false)
 const grassError = ref('')
+// 이 경기에서 따로 바꾼 잔디(matches.grassSurface)가 있으면 그걸, 없으면 구장 기본값을 쓴다.
+const grassOverridden = ref(false)
+const grassSaving = ref(false)
 async function loadStadiumGrass() {
   const gmId = lobbyMatchId
   if (!gmId) return
   try {
     const { $db } = useNuxtApp()
-    const stadiumId = game.value.matchSnapshot?.stadiumId
-      || (await getDoc(doc($db, 'matches', gmId))).data()?.stadiumId
-    if (!stadiumId) return
-    const setting = stadiumGrass((await getDoc(doc($db, 'stadiums', stadiumId))).data()?.surface)
+    const match = (await getDoc(doc($db, 'matches', gmId))).data()
     if (!isCurrentLobby()) return
+    const override = matchGrassOverride(match)
+    grassOverridden.value = !!override
+    const stadiumId = override ? '' : game.value.matchSnapshot?.stadiumId || match?.stadiumId
+    const setting = override ?? (stadiumId ? stadiumGrass((await getDoc(doc($db, 'stadiums', stadiumId))).data()?.surface) : null)
+    if (!isCurrentLobby() || grassSaving.value) return
     if (setting) {
       game.value.grassPattern = setting.pattern
       game.value.grassLines = setting.lines
     }
-  } catch { grassError.value = '구장 잔디 설정을 불러오지 못했습니다.' }
+  } catch { grassError.value = '잔디 설정을 불러오지 못했습니다.' }
+}
+// 이 경기 한정으로 저장한다. 구장 기본값(stadiums.surface)은 건드리지 않는다.
+async function setMatchGrass(pattern: GrassPattern, lines: GrassLines) {
+  const gmId = lobbyMatchId
+  if (!gmId || grassSaving.value) return
+  const previous = { pattern: game.value.grassPattern, lines: game.value.grassLines, overridden: grassOverridden.value }
+  game.value.grassPattern = pattern
+  game.value.grassLines = lines
+  grassSaving.value = true
+  grassError.value = ''
+  try {
+    const { $db } = useNuxtApp()
+    await updateDoc(doc($db, 'matches', gmId), {
+      grassSurface: stadiumGrassCode(pattern, lines),
+      grassSurfaceBy: lobbyAuth.currentUser?.uid ?? '',
+      grassSurfaceAt: Timestamp.now(),
+    })
+    grassOverridden.value = true
+  } catch {
+    if (isCurrentLobby()) {
+      game.value.grassPattern = previous.pattern
+      game.value.grassLines = previous.lines
+      grassOverridden.value = previous.overridden
+      grassError.value = '잔디를 저장하지 못했습니다.'
+    }
+  } finally { grassSaving.value = false }
+}
+async function resetMatchGrass() {
+  const gmId = lobbyMatchId
+  if (!gmId || grassSaving.value) return
+  grassSaving.value = true
+  grassError.value = ''
+  try {
+    const { $db } = useNuxtApp()
+    await updateDoc(doc($db, 'matches', gmId), {
+      grassSurface: deleteField(), grassSurfaceBy: deleteField(), grassSurfaceAt: deleteField(),
+    })
+    grassOverridden.value = false
+  } catch { grassError.value = '구장 기본값으로 되돌리지 못했습니다.' }
+  finally { grassSaving.value = false }
+  if (!grassOverridden.value) await loadStadiumGrass()
 }
 const grassPanelRef = ref<HTMLElement | null>(null)
 const playerPanelRef = ref<HTMLElement | null>(null)
 const grassBg = computed(() => grassBackground(game.value.grassPattern, game.value.grassLines))
 function openGrass() {
   grassOpen.value = !grassOpen.value
+  // 다른 분석관이 바꿨을 수 있으니 열 때마다 최신 값을 다시 읽는다.
+  if (grassOpen.value) void loadStadiumGrass()
 }
 // 잔디 팝업/선수교체 패널 바깥을 누르면 각각 닫는다. 선수교체 토글 버튼도 toolPanel
 // 안에 있어서, 그 버튼을 눌러 직접 여닫을 때는 아래 취소 로직이 끼어들지 않는다.
@@ -2352,11 +2407,29 @@ function undoSub(index: number) {
               </div>
 
               <div v-if="grassOpen" class="grassPop">
-                <p>구장 잔디는 데이터 관리에서 관리자가 설정합니다.</p>
-                <p>{{ game.grassPattern === 0 ? '패턴 없음' : game.grassPattern === 1 ? '연두–녹색' : '녹색–연두' }}<span v-if="game.grassPattern !== 0"> · {{ game.grassLines }}줄</span></p>
+                <div class="popRow">
+                  <span class="popLabel">패턴</span>
+                  <div class="popOpts">
+                    <button v-for="option in GRASS_PATTERNS" :key="option.value" type="button" class="popBtn"
+                      :class="{ on: game.grassPattern === option.value }" :disabled="grassSaving"
+                      @click="setMatchGrass(option.value, game.grassLines)">{{ option.label }}</button>
+                  </div>
+                </div>
+                <div class="popRow">
+                  <span class="popLabel">줄 수</span>
+                  <div class="popOpts">
+                    <button v-for="lines in GRASS_LINE_OPTIONS" :key="lines" type="button" class="popBtn"
+                      :class="{ on: game.grassPattern !== 0 && game.grassLines === lines }" :disabled="grassSaving || game.grassPattern === 0"
+                      @click="setMatchGrass(game.grassPattern, lines)">{{ lines }}줄</button>
+                  </div>
+                </div>
                 <div class="popPreview" :style="{ background: grassBg }" />
-                <p v-if="grassError" role="alert">{{ grassError }}</p>
-                <button class="popOk" @click="grassOpen = false">닫기</button>
+                <p class="grassSource">{{ grassOverridden ? `이 경기만 적용 · ${grassLabel(game.grassPattern, game.grassLines)}` : `구장 기본값 · ${grassLabel(game.grassPattern, game.grassLines)}` }}</p>
+                <p v-if="grassError" class="grassErr" role="alert">{{ grassError }}</p>
+                <div class="popActions">
+                  <button v-if="grassOverridden" type="button" class="popReset" :disabled="grassSaving" @click="resetMatchGrass">구장 기본값으로</button>
+                  <button type="button" class="popOk" @click="grassOpen = false">닫기</button>
+                </div>
               </div>
             </section>
             <section class="startPanel">
@@ -3510,6 +3583,23 @@ button {
   font-size: 11px;
   cursor: pointer
 }
+
+/* 잔디 팝업 — 터치 기준 크기 */
+.grassPop { gap: 12px; padding: 14px }
+.grassPop .popRow { gap: 7px }
+.grassPop .popLabel { font-size: 12px; font-weight: 700; color: rgba(255, 255, 255, .55) }
+.grassPop .popOpts { gap: 3px; padding: 3px; border-radius: 9px; background: rgba(255, 255, 255, .06) }
+.grassPop .popBtn { height: 40px; border: none; border-radius: 7px; background: transparent; color: rgba(255, 255, 255, .75); font-size: 13px }
+.grassPop .popBtn.on { background: rgba(240, 180, 41, .18); box-shadow: inset 0 0 0 1px rgba(240, 180, 41, .5); color: #f5c24a }
+.grassPop .popBtn:active:not(:disabled) { background: rgba(255, 255, 255, .1) }
+.grassPop .popPreview { height: 36px; border-radius: 7px }
+.grassSource { margin: 0; color: rgba(255, 255, 255, .7); font-size: 13px; font-weight: 700 }
+.grassErr { margin: 0; color: #ff8a8a; font-size: 12px }
+.popActions { display: flex; gap: 8px }
+.popActions .popOk { flex: 1; height: 40px; border-radius: 8px; font-size: 14px }
+.popReset { flex: 1; height: 40px; border-radius: 8px; border: 1px solid rgba(255, 255, 255, .18); background: transparent; color: rgba(255, 255, 255, .8); font-size: 13px; font-weight: 700; cursor: pointer }
+.popReset:active:not(:disabled) { background: rgba(255, 255, 255, .1) }
+.popReset:disabled { opacity: .4; cursor: default }
 
 .toolBtn {
   min-width: 0;

@@ -59,6 +59,17 @@ def test_legacy_path_goal_code_remains_readable_without_rewriting_firestore() ->
     assert path.resCode == "G"
 
 
+def test_match_accepts_per_match_grass_override() -> None:
+    now = datetime.now(timezone.utc)
+    match = MatchDoc.model_validate({
+        "date": "2027.09.01", "leagueId": "LALIGA", "seasonId": "20262027", "matchType": "league",
+        "stadiumId": "stadium-1", "homeTeamId": "home", "awayTeamId": "away", "score": {"home": 0, "away": 0},
+        "createdAt": now, "updatedAt": now,
+        "grassSurface": "5", "grassSurfaceBy": "uid-1", "grassSurfaceAt": now,
+    })
+    assert match.grassSurface == "5"
+
+
 def test_match_tree_contract_separates_common_raw_from_legacy_evidence() -> None:
     now = datetime.now(timezone.utc)
     match = MatchDoc.model_validate({

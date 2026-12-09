@@ -50,6 +50,11 @@ class MatchDoc(SchemaModel):
     score: MatchScore
     createdAt: datetime
     updatedAt: datetime
+    # 대기방·입력 화면에서 이 경기에만 적용한 잔디(stadiums.surface 와 같은 0~6 코드).
+    # 화면 표시용이며 구장 기본값보다 우선한다. 없으면 구장 기본값을 쓴다.
+    grassSurface: Literal["0", "1", "2", "3", "4", "5", "6"] | None = None
+    grassSurfaceBy: str | None = None
+    grassSurfaceAt: datetime | None = None
 
 
 class HalfTiming(SchemaModel):

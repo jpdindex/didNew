@@ -45,6 +45,16 @@ export function stadiumGrass(surface: unknown): { pattern: GrassPattern; lines: 
 export function stadiumGrassCode(pattern: GrassPattern, lines: GrassLines): string {
   return String(pattern === 0 ? 0 : (pattern === 1 ? 1 : 4) + GRASS_LINE_OPTIONS.indexOf(lines))
 }
+/**
+ * 경기 한 판에만 적용하는 잔디. matches/{gmId}.grassSurface 에 구장과 같은 코드(0~6)로 저장하며,
+ * 있으면 구장 기본값(stadiums.surface)보다 우선한다. 지우면 다시 구장 기본값을 따른다.
+ */
+export function matchGrassOverride(match: { grassSurface?: unknown } | undefined) {
+  return stadiumGrass(match?.grassSurface)
+}
+export function grassLabel(pattern: GrassPattern, lines: GrassLines): string {
+  return pattern === 0 ? '패턴 없음' : `${pattern === 1 ? '연두–녹색' : '녹색–연두'} · ${lines}줄`
+}
 
 /** 페널티 박스 폭(%) — DidInput.vue 의 .boxL/.boxR width 와 같아야 한다 */
 export const PENALTY_BOX_WIDTH = 15.5

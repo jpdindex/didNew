@@ -1463,6 +1463,34 @@ button:disabled { cursor: default; opacity: .46; }
 .filters { display: grid; grid-template-columns: 1.12fr 1fr .8fr 1fr auto; align-items: end; gap: 10px; border-block: 1px solid var(--line); padding: 13px 0; margin-bottom: 20px; }
 .filters label { display: grid; min-width: 0; gap: 5px; color: var(--muted); font-size: 12px; }
 .filters select { min-width: 0; width: 100%; font-size: 14px; }
+select { color-scheme: dark; }
+select option { color: var(--text); background: var(--surface); }
+select option:checked { color: var(--accent); background: #1d3532; }
+@supports (appearance: base-select) {
+  select, select::picker(select) { appearance: base-select; }
+  select { display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer; }
+  select:disabled { cursor: default; opacity: .46; }
+  select:hover:not(:disabled) { background: var(--surface-hover); border-color: #52746b; }
+  select:open { border-color: var(--accent); }
+  select::picker-icon { color: var(--muted); transition: rotate .15s ease; }
+  select:open::picker-icon { rotate: 180deg; color: var(--accent); }
+  select::picker(select) {
+    margin-top: 6px;
+    padding: 5px;
+    max-height: min(340px, 60vh);
+    color: var(--text);
+    background: #101a20;
+    border: 1px solid var(--line);
+    border-radius: 11px;
+    box-shadow: 0 16px 36px #00000080;
+    scrollbar-color: #3a4f58 transparent;
+    scrollbar-width: thin;
+  }
+  select option { gap: 8px; padding: 9px 11px; border-radius: 7px; font-size: 14px; background: transparent; }
+  select option:hover, select option:focus-visible { background: var(--surface-hover); outline: none; }
+  select option:checked { color: var(--accent); background: #a4e7c91a; font-weight: 700; }
+  select option::checkmark { color: var(--accent); }
+}
 .quiet { background: transparent; font-size: 13px; }
 .rail-header { margin-bottom: 8px; }
 .rail-header h2 { font-size: 17px; }
