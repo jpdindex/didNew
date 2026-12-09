@@ -16,15 +16,19 @@ export interface CalendarComparison {
   message?: string
 }
 
+export function calendarTimeZone(leagueId: string): string {
+  return leagueId === 'LALIGA' ? 'Europe/Madrid' : 'Europe/London'
+}
+
 export function compareCalendarFixture(event: CalendarEvent, homeTeamId: string, awayTeamId: string, matches: {
   id: string; homeTeamId: string; awayTeamId: string; date: string;
   kickoffTime?: string; round?: number; matchType: string;
-}[]): CalendarComparison {
+}[], timeZone = 'Europe/London'): CalendarComparison {
   if (!homeTeamId || !awayTeamId) return { status: 'review', message: '팀 확인 필요' }
   const candidates = matches.filter(match => match.homeTeamId === homeTeamId && match.awayTeamId === awayTeamId)
   if (!candidates.length) return { status: 'new' }
   const match = candidates[0]!
-  const fixture = calendarFixture(event)
+  const fixture = calendarFixture(event, timeZone)
   if (candidates.length !== 1 || match.matchType !== 'league'
     || (fixture.round && match.round && Number(fixture.round) !== match.round)) {
     return { status: 'review', message: '기존 경기 매칭 확인 필요' }
@@ -45,7 +49,7 @@ export function leagueRoundSerial(round: number, occupied: ReadonlySet<number>):
   throw new Error(`${round}라운드 번호 ${String(start).padStart(4, '0')}~${String(start + 9).padStart(4, '0')}가 모두 사용 중입니다.`)
 }
 
-export function calendarFixture(event: CalendarEvent) {
+export function calendarFixture(event: CalendarEvent, timeZone = 'Europe/London') {
   const title = (event.summary || '').replace(/^[^\p{L}\p{N}]+/u, '')
   const matchup = title.split(/\s+(?:대|vs?\.?|versus|–|—|-)\s+/i)
   const start = event.start?.dateTime
@@ -53,7 +57,7 @@ export function calendarFixture(event: CalendarEvent) {
   let kickoffTime = ''
   if (start && /(?:Z|[+-]\d{2}:\d{2})$/i.test(start) && Number.isFinite(Date.parse(start))) {
     const parts = new Intl.DateTimeFormat('en-GB', {
-      timeZone: 'Europe/London', year: 'numeric', month: '2-digit', day: '2-digit',
+      timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
       hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
     }).formatToParts(new Date(start))
     const value = (key: string) => parts.find(part => part.type === key)?.value || ''

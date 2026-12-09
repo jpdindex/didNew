@@ -9,7 +9,7 @@
 import { collection, deleteField, doc, getDoc, getDocs, orderBy, query, setDoc, Timestamp, type Firestore } from 'firebase/firestore'
 import * as XLSX from 'xlsx'
 import type { MatchDoc, StadiumDoc, TeamDoc, TeamSeasonEntry } from '~/types/schema'
-import { calendarFixture, compareCalendarFixture, normalizeCalendarTeam, leagueRoundSerial, type CalendarEvent } from '~/utils/calendarFixtures'
+import { calendarFixture as parseCalendarFixture, calendarTimeZone, compareCalendarFixture, normalizeCalendarTeam, leagueRoundSerial, type CalendarEvent } from '~/utils/calendarFixtures'
 
 const { $db } = useNuxtApp()
 const db = $db as Firestore
@@ -30,6 +30,9 @@ const loading = ref(true)
 const loadError = ref('')
 
 const selectedLeague = ref('EPL')
+function calendarFixture(event: CalendarEvent) {
+  return parseCalendarFixture(event, calendarTimeZone(selectedLeague.value))
+}
 
 onMounted(async () => {
   try {
@@ -390,7 +393,7 @@ watch([selectedLeague, selectedSeason], () => { calendarChanges.value = [] })
 
 function compareCalendarEvent(event: CalendarEvent) {
   const fixture = calendarFixture(event)
-  return compareCalendarFixture(event, resolveCalendarTeam(fixture.homeName), resolveCalendarTeam(fixture.awayName), filteredMatches.value)
+  return compareCalendarFixture(event, resolveCalendarTeam(fixture.homeName), resolveCalendarTeam(fixture.awayName), filteredMatches.value, calendarTimeZone(selectedLeague.value))
 }
 
 async function persistCalendarChange(change: CalendarScheduleChange) {
@@ -855,7 +858,7 @@ async function submitAdd() {
         </div>
         <div class="bulkGrid">
           <div v-for="row in bulkRows" :key="row.key" class="bulkCard">
-            <p v-if="row.calendarSummary" class="calendarSource">캘린더: {{ row.calendarSummary }} · 영국 현지 시간 · 팀·라운드·경기장 확인</p>
+            <p v-if="row.calendarSummary" class="calendarSource">캘린더: {{ row.calendarSummary }} · {{ selectedLeague === 'LALIGA' ? '스페인 본토' : '영국' }} 현지 시간 · 팀·라운드·경기장 확인</p>
             <button type="button" class="bulkRemoveBtn" title="이 칸 삭제" @click="removeBulkRow(row.key)">✕</button>
 
             <div class="bulkField bulkFieldLg gmIdRow" :class="{ gmIdExpanded: bulkGmIdOverride }">

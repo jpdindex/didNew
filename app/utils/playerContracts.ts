@@ -151,6 +151,11 @@ export async function transferPlayer(
     fee?: number; currency?: string
   },
 ): Promise<void> {
+  // A registered destination must keep its real team ID and league, even when
+  // the player management screen is currently filtered to another league.
+  const destination = await getDoc(doc(db, 'teams', data.teamId))
+  if (!destination.exists()) throw new Error('서버에 등록되지 않은 팀입니다. 팀 목록을 새로고침해 주세요.')
+  const destinationLeagueId = destination.data()?.currentLeagueId || data.leagueId || null
   const existing = await fetchPlayerContracts(db, playerId)
   const current = currentClubContract(existing)
   const today = todayLabel()
@@ -175,7 +180,7 @@ export async function transferPlayer(
   if (!contractId) {
     contractId = doc(collection(db, 'players', playerId, 'contracts')).id
     await setDoc(doc(db, 'players', playerId, 'contracts', contractId), {
-      teamId: data.teamId, leagueId: data.leagueId ?? null,
+      teamId: data.teamId, leagueId: destinationLeagueId,
       competitionType: data.competitionType ?? 'league',
       from: startDate, to: null, no: data.no ?? null, pos: data.pos ?? null,
       fromTeamId: current?.teamId ?? null, transferType: data.transferType ?? 'TRANSFER',

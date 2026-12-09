@@ -53,6 +53,18 @@ def test_empty_feed():
     assert parse_events(feed(), date(2026, 1, 1), date(2026, 12, 31)) == ([], 0)
 
 
+def test_laliga_uses_madrid_date_boundaries():
+    content = feed(event('late', ':20261205T233000Z'))
+    assert parse_events(content, date(2026, 12, 5), date(2026, 12, 5), 'Europe/Madrid') == ([], 0)
+    events, _ = parse_events(content, date(2026, 12, 6), date(2026, 12, 6), 'Europe/Madrid')
+    assert events[0]['start']['dateTime'] == '2026-12-06T00:30:00+01:00'
+
+
+def test_laliga_timezone_includes_summer_offset():
+    events, _ = parse_events(feed(event('summer', ':20260821T190000Z')), date(2026, 8, 21), date(2026, 8, 21), 'Europe/Madrid')
+    assert events[0]['start']['dateTime'] == '2026-08-21T21:00:00+02:00'
+
+
 def test_endpoint_parses_public_feed_without_database_writes(monkeypatch):
     import backend.api.api_calendar_import as module
     class Response:

@@ -12,6 +12,7 @@ interface SearchOption {
   label: string
   secondary: string
   special?: boolean
+  searchValues?: string[]
 }
 
 const OTHER_LEAGUE = '__OTHER_LEAGUE__'
@@ -21,6 +22,7 @@ const props = defineProps<{
   teams: TeamOption[]
   disabled?: boolean
   allowOtherLeague?: boolean
+  searchOnly?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -31,6 +33,7 @@ const inputRef = ref<HTMLInputElement | null>(null)
 const query = ref('')
 const open = ref(false)
 const activeIndex = ref(0)
+const searchStarted = ref(false)
 
 function normalize(value: string): string {
   return value
@@ -47,10 +50,11 @@ const options = computed<SearchOption[]>(() => {
       id: team.id,
       label: team.nameKr || team.name || team.id,
       secondary: team.nameFull || team.name || team.nameShort || team.id,
+      searchValues: [team.id, team.name, team.nameKr, team.nameFull, team.nameShort].filter((value): value is string => !!value),
     }))
     .sort((a, b) => a.label.localeCompare(b.label, 'ko'))
   if (props.allowOtherLeague) {
-    teamOptions.push({ id: OTHER_LEAGUE, label: '타 리그', secondary: '추적하지 않는 팀 또는 리그', special: true })
+    teamOptions.push({ id: OTHER_LEAGUE, label: '서버 미등록 팀', secondary: '서버에 없는 팀으로 나가는 경우만 선택', special: true })
   }
   return teamOptions
 })
@@ -66,6 +70,12 @@ function displayValue(id: string): string {
 
 const results = computed(() => {
   const term = normalize(query.value)
+  if (props.searchOnly) {
+    if (!searchStarted.value || !term) return []
+    const matches = options.value.filter(option => !option.special && (option.searchValues || [option.label, option.secondary, option.id])
+      .some(value => normalize(value).includes(term)))
+    return matches.length ? matches : options.value.filter(option => option.special)
+  }
   if (!term) return options.value
   return options.value.filter(option =>
     [option.label, option.secondary, option.id].some(value => normalize(value).includes(term)),
@@ -79,12 +89,14 @@ watch([() => props.modelValue, options], ([id]) => {
 function focusInput() {
   if (props.disabled) return
   open.value = true
+  searchStarted.value = false
   activeIndex.value = 0
   nextTick(() => inputRef.value?.select())
 }
 
 function inputQuery(event: Event) {
   query.value = (event.target as HTMLInputElement).value
+  searchStarted.value = true
   emit('update:modelValue', '')
   open.value = true
   activeIndex.value = 0
@@ -94,6 +106,7 @@ function inputComposingQuery(event: CompositionEvent) {
   const input = event.target as HTMLInputElement
   window.requestAnimationFrame(() => {
     query.value = input.value
+    searchStarted.value = true
     emit('update:modelValue', '')
     open.value = true
     activeIndex.value = 0
@@ -104,6 +117,7 @@ function selectOption(option: SearchOption) {
   emit('update:modelValue', option.id)
   query.value = option.label
   open.value = false
+  searchStarted.value = false
 }
 
 function closeAndNormalize() {
@@ -111,7 +125,7 @@ function closeAndNormalize() {
     if (!open.value) return
     const term = normalize(query.value)
     const exact = options.value.find(option =>
-      [option.label, option.secondary, option.id].some(value => normalize(value) === term),
+      (option.searchValues || [option.label, option.secondary, option.id]).some(value => normalize(value) === term),
     )
     if (exact) selectOption(exact)
     else query.value = displayValue(props.modelValue || '')
@@ -147,7 +161,7 @@ function keydown(event: KeyboardEvent) {
       :value="query"
       :disabled="disabled"
       autocomplete="off"
-      placeholder="팀명 또는 팀 ID 검색"
+      placeholder="팀명 또는 팀코드를 입력하세요"
       @focus="focusInput"
       @input="inputQuery"
       @compositionupdate="inputComposingQuery"
@@ -155,7 +169,8 @@ function keydown(event: KeyboardEvent) {
       @keydown="keydown"
       @blur="closeAndNormalize"
     >
-    <div v-if="open && !disabled" class="teamMenu">
+    <div v-if="searchOnly && open && !disabled && (!searchStarted || !normalize(query))" class="searchHint">팀명 또는 팀코드를 입력하면 클럽팀을 검색합니다.</div>
+    <div v-if="open && !disabled && (!searchOnly || (searchStarted && normalize(query)))" class="teamMenu">
       <button
         v-for="(option, index) in results"
         :key="option.id"
@@ -173,6 +188,7 @@ function keydown(event: KeyboardEvent) {
 </template>
 
 <style scoped>
+.searchHint{padding-top:6px;color:#9caaba;font-size:11px;line-height:1.5}
 .teamSearchSelect{position:relative;width:100%}
 .teamSearchSelect>input{width:100%;height:34px;box-sizing:border-box;margin:0;padding:0 9px;border:1px solid #3b4654;border-radius:4px;background:#171d27;color:#fff;font:inherit}
 .teamSearchSelect>input:disabled{color:#7f8996;background:#171c23;border-color:#2a323d;cursor:not-allowed}

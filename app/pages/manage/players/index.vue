@@ -4,8 +4,9 @@
 // (해외/타 리그 포함) 팀 필터 없이 리그+시즌만으로도 조회되지만, 그 리그 소속 팀들의
 // 계약만 모아서 찾는 방식이라 결과는 항상 그 리그로 좁혀진다.
 
-import { collection, doc, getDocs, orderBy, query, setDoc, Timestamp, writeBatch, type Firestore } from 'firebase/firestore'
+import { collection, doc, getDocs, setDoc, Timestamp, writeBatch, type Firestore } from 'firebase/firestore'
 import type { LeagueDoc, PlayerDoc, TeamDoc } from '~/types/schema'
+import { isTransferClubTeam } from '~/utils/transferTeamOptions'
 import {
   comparePlayerIds, fetchPlayerProfiles, fetchPlayerContracts, fetchPlayersByTeamsAndSeason, todayLabel, transferPlayer, retirePlayer, departToOtherLeague,
   updatePlayerContract, deletePlayerContract, type PlayerContract, type PlayerRow,
@@ -130,6 +131,7 @@ function buildPlayerSearchTerms(values: { name?: string | null; nameEn?: string 
 }
 
 const leagueTeams = computed(() => teams.value.filter(t => t.currentLeagueId === selectedLeague.value))
+const transferTeams = computed(() => teams.value.filter(team => isTransferClubTeam(team, competitionTypes.value)))
 
 function shirtNumber(r: { player: PlayerRow; contracts: PlayerContract[] }): number | null {
   const value = Number.parseInt(String(contractForFilter(r)?.no ?? ''), 10)
@@ -250,7 +252,7 @@ async function loadPlayers() {
 onMounted(async () => {
   try {
     const [teamsSnap, leaguesSnap] = await Promise.all([
-      getDocs(query(collection(db, 'teams'), orderBy('name'))),
+      getDocs(collection(db, 'teams')),
       getDocs(collection(db, 'leagues')),
     ])
     teams.value = teamsSnap.docs.map(d => ({ id: d.id, ...(d.data() as TeamDoc) }))
@@ -413,6 +415,11 @@ async function submitTransfer() {
     detailError.value = numberChange ? '현재 소속팀을 확인할 수 없습니다.' : '이적할 팀을 선택하세요.'
     return
   }
+  const targetTeam = transferTeams.value.find(team => team.id === targetTeamId)
+  if (targetTeamId !== OTHER_LEAGUE && !targetTeam) {
+    detailError.value = '서버에 등록된 클럽팀을 선택하세요. 국가대표·테스트 팀은 이적 대상으로 선택할 수 없습니다.'
+    return
+  }
   savingPlayer.value = true
   detailError.value = ''
   try {
@@ -421,7 +428,7 @@ async function submitTransfer() {
     } else {
       await transferPlayer(db, r.player.id, r.player.name, {
         teamId: targetTeamId, no: transferForm.value.no || undefined, pos: transferForm.value.pos || undefined,
-        leagueId: selectedLeague.value, competitionType: 'league',
+        leagueId: targetTeam?.currentLeagueId || (numberChange ? currentClubContract(detailContracts.value)?.leagueId : undefined), competitionType: 'league',
         transferType: numberChange ? 'TRANSFER' : transferForm.value.transferType,
         from: transferForm.value.from.trim(),
         fee: transferForm.value.fee ? Number(transferForm.value.fee) : undefined,
@@ -787,7 +794,7 @@ async function submitAddPlayer() {
 
             <div v-if="transferOpen" class="transferForm">
               <label>이적할 팀
-                <TeamSearchSelect v-model="transferForm.teamId" :teams="leagueTeams" allow-other-league />
+                <TeamSearchSelect v-model="transferForm.teamId" :teams="transferTeams" :disabled="savingPlayer" allow-other-league search-only />
               </label>
               <label>이적일<input v-model="transferForm.from" placeholder="YYYY.MM.DD"></label>
               <template v-if="transferForm.teamId !== OTHER_LEAGUE">
@@ -813,7 +820,7 @@ async function submitAddPlayer() {
                 </label>
               </template>
               <span v-if="transferForm.transferType === 'NUMBER_CHANGE'" class="addFromHint">현재 소속팀은 유지하고 등번호와 포지션만 변경합니다.</span>
-              <span v-else-if="transferForm.teamId === OTHER_LEAGUE" class="addFromHint">우리가 추적하지 않는 팀/리그로 나가는 경우입니다 — 새 계약은 안 만들고, 지금 계약만 닫고 스쿼드에서 뺍니다. (은퇴가 아니므로 계속 활성 선수로 남습니다)</span>
+              <span v-else-if="transferForm.teamId === OTHER_LEAGUE" class="addFromHint">서버에 등록되지 않은 팀으로 나가는 경우에만 선택하세요. 기존 계약과 스쿼드만 정리하며, 임의 팀코드나 새 계약은 만들지 않습니다.</span>
               <span v-else class="addFromHint">오늘({{ todayLabel() }})부터 새 팀 소속으로 등록되고, 이전 팀 스쿼드에선 자동으로 빠집니다.</span>
               <div class="addActions">
                 <button :disabled="!transferForm.teamId || savingPlayer" class="applyBtn" @click="submitTransfer">확정</button>

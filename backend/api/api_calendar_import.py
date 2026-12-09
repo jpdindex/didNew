@@ -3,6 +3,7 @@ from datetime import date, datetime
 import re
 from urllib.parse import unquote, urlsplit
 from zoneinfo import ZoneInfo
+from typing import Literal
 
 import httpx
 from fastapi import APIRouter, Depends
@@ -14,7 +15,7 @@ from backend.system.system_firestore import BackendError, RequiredUser, JpdDidDa
 from backend.api.api_player_requests import manager_user
 
 router = APIRouter(prefix='/calendar-import', tags=['calendar-import'])
-LONDON = ZoneInfo('Europe/London')
+LEAGUE_TIMEZONES = {'EPL': 'Europe/London', 'LALIGA': 'Europe/Madrid'}
 MAX_BYTES = 4 * 1024 * 1024
 
 
@@ -68,6 +69,7 @@ class CalendarImportRequest(BaseModel):
     url: str = Field(max_length=2048)
     start: date
     end: date
+    leagueId: Literal['EPL', 'LALIGA'] = 'EPL'
 
 
 def validate_public_url(url: str) -> str:
@@ -80,7 +82,8 @@ def validate_public_url(url: str) -> str:
     return url
 
 
-def parse_events(content: bytes, start: date, end: date) -> tuple[list[dict], int]:
+def parse_events(content: bytes, start: date, end: date, time_zone: str = 'Europe/London') -> tuple[list[dict], int]:
+    local_zone = ZoneInfo(time_zone)
     try:
         calendar = Calendar.from_ical(content)
     except (ValueError, TypeError) as exc:
@@ -105,7 +108,7 @@ def parse_events(content: bytes, start: date, end: date) -> tuple[list[dict], in
             if value.tzinfo is None:
                 skipped += 1
                 continue
-            local = value.astimezone(LONDON)
+            local = value.astimezone(local_zone)
             event_date = local.date()
             event_start = {'dateTime': local.isoformat()}
         elif isinstance(value, date):
@@ -143,5 +146,5 @@ def import_public_calendar(body: CalendarImportRequest, _user: RequiredUser):
                 chunks.append(chunk)
     except httpx.HTTPError as exc:
         raise BackendError('캘린더 서버에 연결하지 못했습니다. 잠시 후 다시 조회하세요.', 502, 'calendar_unavailable') from exc
-    events, skipped = parse_events(b''.join(chunks), body.start, body.end)
+    events, skipped = parse_events(b''.join(chunks), body.start, body.end, LEAGUE_TIMEZONES[body.leagueId])
     return {'events': events, 'skipped': skipped}

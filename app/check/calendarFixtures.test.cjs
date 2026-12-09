@@ -7,7 +7,7 @@ const utility = { exports: {} }
 vm.runInNewContext(transformSync(fs.readFileSync('app/utils/calendarFixtures.ts', 'utf8'), {
   loader: 'ts', format: 'cjs',
 }).code, { module: utility, exports: utility.exports })
-const { leagueRoundSerial, calendarFixture, compareCalendarFixture } = utility.exports
+const { leagueRoundSerial, calendarFixture, compareCalendarFixture, calendarTimeZone } = utility.exports
 
 test('early round 23 matches start at 221 regardless of the season maximum', () => {
   const used = new Set([1, 2, 120, 250, 380])
@@ -83,4 +83,27 @@ test('new fixtures stay new; unknown teams, ambiguous matches, round conflicts a
   assert.equal(compareCalendarFixture(event, 'E-LI', 'E-LE', [storedMatch(), storedMatch({ id: 'other' })]).status, 'review')
   assert.equal(compareCalendarFixture(event, 'E-LI', 'E-LE', [storedMatch({ round: 16 })]).status, 'review')
   assert.equal(compareCalendarFixture({ ...event, start: { date: '2026-12-14' } }, 'E-LI', 'E-LE', [storedMatch()]).status, 'review')
+})
+
+test('LaLiga uses Madrid winter/summer time while EPL stays on London time', () => {
+  for (const timestamp of ['2026-12-04T20:00:00Z', '2026-08-21T19:00:00Z']) {
+    const event = { id: 'time', start: { dateTime: timestamp } }
+    assert.equal(calendarFixture(event, calendarTimeZone('LALIGA')).kickoffTime, '21:00')
+    assert.equal(calendarFixture(event, calendarTimeZone('EPL')).kickoffTime, '20:00')
+  }
+})
+
+test('LaLiga comparison does not suggest an hour-early overwrite of correct Spanish time', () => {
+  const event = { id: 'la', summary: 'FC Barcelona vs Celta', description: 'Jornada 15', start: { dateTime: '2026-12-05T20:00:00Z' } }
+  const match = storedMatch({ id: '20262027LALIGAjpd0141', homeTeamId: 'S-BA', awayTeamId: 'S-CE', date: '2026.12.05', kickoffTime: '21:00' })
+  assert.equal(compareCalendarFixture(event, 'S-BA', 'S-CE', [match], calendarTimeZone('LALIGA')).status, 'registered')
+})
+
+test('Madrid midnight rollover and time-unknown events preserve the right local date', () => {
+  const fixture = calendarFixture({ id: 'late', start: { dateTime: '2026-12-05T23:30:00Z' } }, calendarTimeZone('LALIGA'))
+  assert.equal(fixture.date, '2026.12.06')
+  assert.equal(fixture.kickoffTime, '00:30')
+  const unknown = calendarFixture({ id: 'tbd', start: { date: '2026-12-05' } }, calendarTimeZone('LALIGA'))
+  assert.equal(unknown.date, '2026.12.05')
+  assert.equal(unknown.kickoffTime, '')
 })

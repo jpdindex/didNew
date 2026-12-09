@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { calendarFixture, type CalendarEvent, type CalendarComparison } from '~/utils/calendarFixtures'
+import { calendarFixture as parseCalendarFixture, calendarTimeZone, type CalendarEvent, type CalendarComparison } from '~/utils/calendarFixtures'
 
 const emit = defineEmits<{ import: [events: CalendarEvent[]]; update: [event: CalendarEvent]; close: [] }>()
 const props = defineProps<{
@@ -8,6 +8,9 @@ const props = defineProps<{
   updatingEventId: string; updatesDisabled: boolean; updateErrors: Record<string, string>
 }>()
 const { request } = useBackendApi()
+function calendarFixture(event: CalendarEvent) {
+  return parseCalendarFixture(event, calendarTimeZone(props.leagueId))
+}
 const config = useRuntimeConfig()
 const defaultUrl = computed(() => props.leagueId === 'EPL'
   ? 'https://calendar.google.com/calendar/ical/ff483dd3b2aba6daf453c8693574e2f3f07ef8445a274541b95f3bd97bed6e21%40group.calendar.google.com/public/basic.ics'
@@ -76,7 +79,7 @@ async function loadEvents() {
   try {
     const result = await request<{ events: CalendarEvent[]; skipped: number }>('/api/v1/calendar-import/public-ical', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url: url.value.trim(), start: from.value, end: until.value }),
+      body: JSON.stringify({ url: url.value.trim(), start: from.value, end: until.value, leagueId: props.leagueId }),
       signal: AbortSignal.timeout(30000),
     })
     events.value = result.events.filter(event => {
@@ -93,7 +96,7 @@ async function loadEvents() {
 <template>
   <section class="calendarPanel" aria-label="공개 캘린더에서 경기 불러오기">
     <div class="panelTitle"><h2>공개 캘린더에서 불러오기</h2><button :disabled="busy" @click="emit('close')">닫기</button></div>
-    <p>{{ props.leagueLabel }} 일정을 영국 현지 시간으로 불러옵니다. 계정 연결 없이 조회하며, 확인 후 저장하세요.</p>
+    <p>{{ props.leagueLabel }} 일정을 {{ props.leagueId === 'LALIGA' ? '스페인 본토' : '영국' }} 현지 시간으로 불러옵니다. 계정 연결 없이 조회하며, 확인 후 저장하세요.</p>
     <p v-if="!url.trim()" class="warning">{{ props.leagueLabel }}의 iCal 공개 주소를 입력하세요.</p>
     <details class="calendarSourceSettings" :open="!url.trim()">
       <summary>캘린더 주소 확인·변경</summary>
