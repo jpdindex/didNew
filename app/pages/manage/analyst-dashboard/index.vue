@@ -58,9 +58,6 @@ const league = ref<string>('all')
 const season = ref<string>('all')
 const round = ref<string>('all')
 
-const lifecycleLabels: Record<Lifecycle, string> = {
-  ready: '대기', H1: '전반 진행', H1_done: '전반 종료', H2: '후반 진행', H2_done: '후반 종료', final: '분석 종료',
-}
 const levelOptions: { value: 'all' | AnalystLevel; label: string }[] = [
   { value: 'all', label: '전체 등급' },
   { value: 'advanced', label: 'ADVANCED' },
@@ -238,12 +235,6 @@ function relativeDay(value: string | null) {
 function isIdle(value: string | null) {
   const days = daysSince(value)
   return days === null || days >= IDLE_DAYS
-}
-
-function statusTone(status: Lifecycle) {
-  if (status === 'final') return 'done'
-  if (status === 'ready') return 'idle'
-  return 'live'
 }
 
 const showAllTeams = ref(false)
@@ -623,8 +614,7 @@ onMounted(load)
                   <span class="recentDate">{{ inputDateRound(input) }}</span>
                   <span class="recentMatch">
                     <!-- 점수는 담당 팀 쪽을 먼저 적어 팀명 순서와 맞춘다. -->
-                    <b><span class="recentOwn">{{ input.teamName }}</span> <span class="recentScore">{{ input.side === 'A' ? input.score.away : input.score.home }}:{{ input.side === 'A' ? input.score.home : input.score.away }}</span> {{ input.opponentName }}</b>
-                    <em class="status" :class="statusTone(input.status)">{{ lifecycleLabels[input.status] ?? input.status }}</em>
+                    <b><span class="recentOwn">{{ input.teamName }}</span> <span class="recentScore">{{ input.side === 'A' ? input.score.away : input.score.home }}:{{ input.side === 'A' ? input.score.home : input.score.away }}</span> <span class="recentOpp">{{ input.opponentName }}</span></b>
                   </span>
                   <span class="recentMeta">
                     <em :class="input.role">{{ input.role === 'primary' ? '주' : '부' }}</em>
@@ -807,10 +797,6 @@ onMounted(load)
 .moreBtn { width: 100%; min-height: 36px; margin-top: 8px; border: 1px dashed var(--line2); border-radius: 2px; background: transparent; color: var(--cyan); font: inherit; font-size: 12px; font-weight: 700; cursor: pointer; }
 .moreBtn:active { background: rgba(57,208,245,.14); }
 .recentEmpty { margin: 0; padding: 12px 0; color: var(--faint); font-size: 12px; }
-.status { margin-left: 6px; padding: 1px 5px; border-radius: 2px; font-size: 10px; font-style: normal; font-weight: 800; letter-spacing: .04em; }
-.status.done { background: rgba(160,205,228,.08); color: var(--muted); box-shadow: inset 0 0 0 1px rgba(160,205,228,.2); }
-.status.live { background: rgba(80,240,150,.12); color: #6ff0a6; box-shadow: inset 0 0 0 1px rgba(80,240,150,.4); }
-.status.idle { background: var(--cyanSoft); color: var(--cyan); box-shadow: inset 0 0 0 1px rgba(57,208,245,.4); }
 .statGrid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin: 16px 18px 0; }
 .stat { display: grid; gap: 4px; padding: 12px 10px; border: 1px solid var(--line); background: rgba(57,208,245,.05); clip-path: polygon(8px 0, 100% 0, 100% 100%, 0 100%, 0 8px); }
 .stat span { color: var(--cyan); font-size: 11px; font-weight: 700; letter-spacing: .06em; opacity: .8; }
@@ -861,9 +847,10 @@ onMounted(load)
 .recentDate { color: var(--text); font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .recentMatch { display: flex; align-items: center; min-width: 0; }
 .recentMatch b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; }
-.recentMatch .status { flex: none; }
 /* 분석관이 담당한 팀은 시안, 상대 팀은 흐리게 */
 .recentMatch b { color: var(--muted); }
+/* 상대 팀은 작게 — 담당 팀과 점수가 먼저 보이도록 */
+.recentOpp { font-size: 11px; }
 .recentOwn { color: var(--cyan); font-weight: 800; }
 .recentScore { margin: 0 4px; font-weight: 800; font-variant-numeric: tabular-nums; color: #fff; }
 .recentMeta { display: flex; align-items: center; gap: 8px; }

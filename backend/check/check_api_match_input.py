@@ -923,6 +923,38 @@ def test_calendar_endpoint_returns_dates_without_any_match_details(monkeypatch):
     assert api_match_input.list_input_calendar(2026, 10)['fixtures'] == [{'date': '2026-10-08', 'leagueId': 'EPL'}]
 
 
+def test_calendar_fixtures_mark_a_match_done_only_when_both_sides_are_final():
+    from types import SimpleNamespace
+    from backend.system.system_firestore import JpdDidData
+
+    def snap(doc_id, values, gm_id=None):
+        parent = SimpleNamespace(parent=SimpleNamespace(id=gm_id)) if gm_id else None
+        return SimpleNamespace(id=doc_id, to_dict=lambda: values, reference=SimpleNamespace(parent=parent))
+
+    class Query:
+        def __init__(self, rows):
+            self.rows = rows
+        def select(self, fields):
+            return self
+        def where(self, filter):
+            return self
+        def stream(self, **kwargs):
+            return list(self.rows)
+
+    matches = [snap('done', {'date': '2026.12.01', 'leagueId': 'EPL'}),
+               snap('half', {'date': '2026.12.01', 'leagueId': 'EPL'}),
+               snap('new', {'date': '2026.12.02', 'leagueId': 'EPL'})]
+    summaries = [
+        snap('current', {'inputStatus': {'H': {'rawStatus': 'final'}, 'A': {'completed': True}}}, 'done'),
+        snap('current', {'inputStatus': {'H': {'rawStatus': 'final'}, 'A': {'lifecycleStatus': 'H2', 'completed': False}}}, 'half'),
+    ]
+    data = object.__new__(JpdDidData)
+    data.db = SimpleNamespace(collection=lambda name: Query(matches), collection_group=lambda name: Query(summaries))
+    fixtures = data.list_calendar_fixtures(2026, 12)
+    assert sorted((item['date'], item['done']) for item in fixtures) == [
+        ('2026-12-01', False), ('2026-12-01', True), ('2026-12-02', False)]
+
+
 @pytest.mark.parametrize('half', ['H1', 'H2'])
 def test_preview_bootstrap_reads_only_the_requested_half_without_setup(monkeypatch, half):
     class Data:

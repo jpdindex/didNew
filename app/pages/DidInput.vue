@@ -2934,7 +2934,7 @@ async function finishHalf() {
   <div class="page">
     <div class="frameViewport">
       <div class="frame" :class="{ mirrored: game.mirrored }">
-        <section class="left" :style="{ paddingBottom: (tableExpanded ? 380 : 210) + 'px' }">
+        <section class="left" :style="{ paddingBottom: (tableExpanded ? 380 : 222) + 'px' }">
           <div class="statBar">
             <button class="cardIcon" :class="{ on: cardOpen }" title="카드 입력" aria-label="카드 입력" @click="openCardPanel"><svg
                 class="cardGlyph" viewBox="0 0 26 18" width="36" height="25" aria-hidden="true">
@@ -2985,6 +2985,10 @@ async function finishHalf() {
             <div v-if="inputMode !== '분석'" class="modeTag">실시간</div>
           </div>
 
+          <!-- 스코어부터 기록실까지 한 장의 카드로 묶는다. 기록실(.table 등)은 .left 기준 absolute 라 카드 아래쪽은 기록실 테두리가 이어 그린다. -->
+          <div class="matchCard">
+          <!-- 카드 바깥을 한 겹 더 감싸는 테두리. 기록실 높이만큼 아래로 늘려 카드 전체를 두른다. -->
+          <div class="matchCardOuter" :class="{ expanded: tableExpanded }" aria-hidden="true" />
           <div class="scoreBar">
             <div class="team" :class="{ mine: team === leftTeam }">{{ leftTeamName }}</div>
             <div class="score">{{ leftScore }}</div>
@@ -3037,6 +3041,7 @@ async function finishHalf() {
             <button @click="stepRangeDelta(1)">+1</button><button @click="stepRangeDelta(10)">+10</button>
             <button class="rangeApply" @click="applyRangeEdit">적용</button><button class="rangeDelete"
               @click="deleteRangeRecords">삭제</button><button class="rangeCancel" @click="cancelRangeEdit">취소</button>
+          </div>
           </div>
           <div v-if="!tableShown" class="tableLoading" :class="{ expanded: tableExpanded }">서버 응답 중…</div>
           <div v-if="codeView && tableShown" class="codePanel" :class="{ expanded: tableExpanded }">
@@ -3622,6 +3627,36 @@ button {
   padding-bottom: 210px
 }
 
+/* 스코어·경기장·구간 수정 줄을 감싸는 카드 윗부분. 아래 테두리는 기록실이 이어 그린다. */
+.matchCard {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  margin: 10px 12px 0;
+  border: 1px solid rgba(255, 255, 255, .14);
+  border-bottom: 0;
+  border-radius: 10px 10px 0 0;
+  background: #1f2329
+}
+
+/* 바깥 테두리: 카드에서 4px 떨어진 한 겹 더. 아래쪽은 기록실 높이(198 / 펼침 356px)만큼 내려간다. */
+.matchCardOuter {
+  position: absolute;
+  top: -6px;
+  left: -6px;
+  right: -6px;
+  bottom: -203px;
+  border: 1px solid rgba(255, 255, 255, .1);
+  border-radius: 15px;
+  pointer-events: none
+}
+
+.matchCardOuter.expanded {
+  bottom: -361px
+}
+
 .statBar {
   position: relative;
   flex: 0 0 auto;
@@ -4107,7 +4142,7 @@ button {
   grid-template-columns: minmax(120px, 1fr) 27px auto 27px minmax(150px, 1fr);
   align-items: center;
   gap: 10px;
-  padding: 8px 14px;
+  padding: 5px 14px;
   border-bottom: 1px solid rgba(255, 255, 255, .08)
 }
 
@@ -4163,7 +4198,7 @@ button {
   background: #111417;
   border: 1px solid rgba(255, 255, 255, .1);
   border-radius: 6px;
-  padding: 7px 21px
+  padding: 4px 21px
 }
 
 .clockRow {
@@ -4248,10 +4283,13 @@ button {
 /* 외부 노출용 코드 보기: 기록표 자리를 표 60% + JSON 로그 40%로 나눠 쓴다. */
 .codePanel {
   position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 210px;
+  left: 12px;
+  right: 12px;
+  bottom: 24px;
+  border: 1px solid rgba(255, 255, 255, .14);
+  border-radius: 0 0 10px 10px;
+  background: #1f2329;
+  height: 198px;
   display: grid;
   grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
   border-top: 1px solid rgba(255, 255, 255, .08);
@@ -4261,7 +4299,7 @@ button {
 }
 
 .codePanel.expanded {
-  height: 380px
+  height: 356px
 }
 
 .codeTable {
@@ -4582,10 +4620,13 @@ button {
 
 .tableLoading {
   position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 210px;
+  left: 12px;
+  right: 12px;
+  bottom: 24px;
+  border: 1px solid rgba(255, 255, 255, .14);
+  border-radius: 0 0 10px 10px;
+  background: #1f2329;
+  height: 198px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -4596,24 +4637,30 @@ button {
 }
 
 .tableLoading.expanded {
-  height: 380px
+  height: 356px
 }
 
+/* 기록실 아래 24px는 비워 둔다. 드래그하던 손가락이 화면 아래 가장자리에 닿아
+   안드로이드 내비게이션 바가 올라오는 일을 줄이기 위함.
+   높이 198px = 헤더 + 기록 4행(42px). 스코어바를 줄인 만큼 늘려서 경기장 크기는 그대로. */
 .table {
   position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 210px;
+  left: 12px;
+  right: 12px;
+  bottom: 24px;
+  border: 1px solid rgba(255, 255, 255, .14);
+  border-radius: 0 0 10px 10px;
+  background: #1f2329;
+  height: 198px;
   box-sizing: border-box;
-  padding-bottom: 10px;
+  padding-bottom: 0;
   overflow-y: auto;
   border-top: 1px solid rgba(255, 255, 255, .08);
   transition: height .18s ease
 }
 
 .table.expanded {
-  height: 380px
+  height: 356px
 }
 
 .thead,
@@ -4648,7 +4695,9 @@ button {
   background: #f0b429;
   color: #1a1a1a;
   font-weight: 800;
-  font-size: 14px;
+  font-size: 12px;
+  padding-top: 4px;
+  padding-bottom: 4px;
   position: sticky;
   top: 0;
   /* No 칸(.noCell)이 position:relative 라, z-index 가 없으면 스크롤된 행 번호가 헤더 위로 비친다 */
@@ -4662,7 +4711,7 @@ button {
   font-weight: 500;
   min-height: 42px;
   align-items: center;
-  border-bottom: 1px solid rgba(255, 255, 255, .06);
+  border-bottom: 1px solid rgba(255, 255, 255, .14);
   cursor: pointer;
   user-select: none;
   -webkit-user-select: none;
@@ -5534,6 +5583,8 @@ section.right {
   display: flex;
   flex-direction: column;
   padding: 10px;
+  /* 아래쪽은 기록실(bottom: 24px)과 끝선을 맞춘다: 16 + 슈팅 그룹 테두리 1 + 안쪽 여백 7 = 24px */
+  padding-bottom: 16px;
   gap: 10px;
   overflow: hidden
 }
@@ -5565,7 +5616,9 @@ section.right h1 {
   color: #eee;
   font-weight: 800;
   margin-bottom: 8px;
-  font-size: 18px
+  /* 오른쪽 아래 여백(16px)을 늘린 만큼 제목 두 줄을 줄여서 골대 크기를 유지한다 */
+  font-size: 16px;
+  line-height: 1.2
 }
 
 .kickGrid {

@@ -415,9 +415,25 @@ class JpdDidData:
                 )
         return list(found.items())
 
-    def list_calendar_fixtures(self, year: int, month: int) -> list[dict[str, str]]:
-        """Only dates/leagues for calendar dots; never open RAW or Drafts."""
+    def list_calendar_fixtures(self, year: int, month: int) -> list[dict[str, Any]]:
+        """Dates/leagues for calendar dots plus whether each match is fully analysed.
+
+        Completion comes from the schedule read model (inputSummaries) in one
+        projected range query; RAW and Drafts are never opened here.
+        """
         next_year, next_month = (year + 1, 1) if month == 12 else (year, month + 1)
+        def read_done() -> set[str]:
+            query = self.db.collection_group("inputSummaries").select(["inputStatus"]).where(
+                filter=FieldFilter("date", ">=", f"{year}.{month:02d}.01")
+            ).where(filter=FieldFilter("date", "<", f"{next_year}.{next_month:02d}.01"))
+            done: set[str] = set()
+            for snapshot in query.stream(retry=None, timeout=20):
+                status = (snapshot.to_dict() or {}).get("inputStatus") or {}
+                if all(self._side_done(status.get(side)) for side in ("H", "A")):
+                    match_ref = snapshot.reference.parent.parent
+                    if match_ref is not None:
+                        done.add(match_ref.id)
+            return done
         def read_format(separator: str) -> list[tuple[str, dict[str, str]]]:
             start = f"{year}{separator}{month:02d}{separator}01"
             end = f"{next_year}{separator}{next_month:02d}{separator}01"
@@ -430,9 +446,17 @@ class JpdDidData:
                     if (values := snapshot.to_dict()) and self._date_in_month(values.get("date"), year, month)]
         # The format ranges overlap ("2026.12.03" also falls in the "-" range), so
         # keep each match once.
-        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="calendar-dates") as executor:
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="calendar-dates") as executor:
+            done_future = executor.submit(read_done)
             fixtures = {match_id: item for rows in executor.map(read_format, ("", "-", ".")) for match_id, item in rows}
-        return list(fixtures.values())
+            done = done_future.result()
+        # A fixture without a summary has nothing finished yet, so it counts as remaining.
+        return [{**item, "done": match_id in done} for match_id, item in fixtures.items()]
+
+    @staticmethod
+    def _side_done(state: Any) -> bool:
+        """Same rule as the schedule card: RAW final or a completed lifecycle."""
+        return isinstance(state, dict) and (state.get("rawStatus") == "final" or state.get("completed") is True)
 
     @classmethod
     def _date_in_month(cls, value: Any, year: int, month: int) -> bool:
@@ -2736,8 +2760,10 @@ class JpdDidData:
             records = reference.collection("records")
             if isinstance(stored_dap, (int, float)):
                 # The final KPI stored on RAW is what the match report shows.
-                count = records.count().get(retry=None, timeout=30)
-                return int(stored_dap), int(count[0][0].value)
+                # Only final sides reach here, and recordCount matters only for
+                # unfinished ones (lowest-DAP fallback), so skip the per-session
+                # count query: it made the dashboard one round trip per side.
+                return int(stored_dap), 0
             kpi_records = []
             for record_snapshot in records.stream(retry=None, timeout=30):
                 record = record_snapshot.to_dict() or {}

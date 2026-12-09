@@ -48,7 +48,7 @@ const selectedMatchId = ref<string>('')
 const selectedTeam = ref<'home' | 'away' | null>(null)
 const roleDialogOpen = ref(false)
 const matches = ref<MatchItem[]>([])
-type CalendarFixture = { date: string; leagueId: string }
+type CalendarFixture = { date: string; leagueId: string; done?: boolean }
 const calendarFixtures = ref<CalendarFixture[]>([])
 const calendarCache = useState<Record<string, CalendarFixture[]>>('schedule-calendar-dates', () => ({}))
 let calendarGeneration = 0
@@ -90,6 +90,17 @@ const matchCountByDate = computed(() => {
     counts[fixture.date] = (counts[fixture.date] ?? 0) + 1
   }
   return counts
+})
+
+// 경기가 하나라도 안 끝난 날짜(선택한 리그 기준). 달력 띠를 빨간색으로 표시한다.
+// done 값이 없는 응답(이전 서버)은 지금처럼 하늘색으로 둔다.
+const pendingByDate = computed(() => {
+  const pending: Record<string, boolean> = {}
+  for (const fixture of calendarFixtures.value) {
+    if (selectedLeague.value !== 'all' && fixture.leagueId !== selectedLeague.value) continue
+    if (fixture.done === false) pending[fixture.date] = true
+  }
+  return pending
 })
 
 const DOW_NAMES = ['일', '월', '화', '수', '목', '금', '토']
@@ -641,6 +652,7 @@ function onCancel() {
                 active: c.ymd && c.ymd === selectedDate,
                 today: c.ymd === todayYmd,
                 hasMatch: c.ymd && (matchCountByDate[c.ymd] ?? 0) > 0,
+                pending: c.ymd && pendingByDate[c.ymd],
               }"
               :disabled="!c.day"
               @click="pickDate(c.ymd)"
@@ -942,6 +954,8 @@ function onCancel() {
 .cell.hasMatch { color: #fff; background: #65676c; border-color: rgba(0,0,0,0.25); }
 .cell.hasMatch .num { font-weight: 700; }
 .cell.hasMatch::before { content: ''; position: absolute; left: 10px; right: 10px; top: -1px; height: 2px; border-radius: 0 0 2px 2px; background: #3fb3cc; }
+/* 그날 경기 중 하나라도 분석이 안 끝났으면 빨간 띠 */
+.cell.hasMatch.pending::before { background: #e5484d; }
 /* 오늘: 숫자에만 얇은 고리 */
 .cell.today .num { color: rgba(255,255,255,0.85); display: inline-grid; place-items: center; min-width: 28px; height: 28px; margin: -5px 0 0; padding: 0 6px; border-radius: 14px; border: 1px solid rgba(255,255,255,0.6); box-sizing: border-box; }
 .cell.active { border-color: #f1b400; background: #e4e5e7; color: #1c1d20; }
