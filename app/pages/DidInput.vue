@@ -297,6 +297,7 @@ onMounted(async () => {
   let initialDraft: DraftResponse | null = null
   let enteredDraft: DraftResponse | null = null
   let enteredSetup: InputSetup | null = null
+  let serverSquads: { home: MatchSquadPlayer[]; away: MatchSquadPlayer[] } | null = null
   const preparedInput = usePreparedInput()
   const preparedEntry = preparedInput.value
   preparedInput.value = null
@@ -317,9 +318,8 @@ onMounted(async () => {
       if (entry.participant.level) game.value.recorderLevel = entry.participant.level
       game.value.lifecycleControl = entry.participant.control === true
       enterSucceeded = true
-      if (!game.value.squads.home.length || !game.value.squads.away.length) {
-        game.value.squads = { home: entry.squads.H, away: entry.squads.A }
-      }
+      serverSquads = { home: entry.squads.H, away: entry.squads.A }
+      game.value.squads = serverSquads
       enteredSetup = requestedTeam === 'away' ? entry.inputSetup.A : entry.inputSetup.H
       if (entry.draft.status === 'ok') {
         initialDraft = entry.draft
@@ -364,7 +364,8 @@ onMounted(async () => {
       }>(
         `/api/v1/match-input/matches/${encodeURIComponent(matchId)}/squads`
       )
-      if (!game.value.squads.home.length || !game.value.squads.away.length) game.value.squads = { home: payload.H, away: payload.A }
+      serverSquads = { home: payload.H, away: payload.A }
+      game.value.squads = serverSquads
       const setups = payload.inputSetup ?? { H: null, A: null }
       applyInputSetup(requestedTeam === 'away' ? setups.A : setups.H)
     } catch {
@@ -377,6 +378,9 @@ onMounted(async () => {
     recoveredDraft = true
     records.value = [...game.value.records]
   }
+  // Draft recovery may contain an older roster. Keep its records/assignments,
+  // while the selectable players and numbers use this fixture's fresh lookup.
+  if (serverSquads) game.value.squads = serverSquads
   // A running clock is never restored from an old seconds snapshot. Rejoin it
   // from the durable start timestamp; only a paused clock uses saved seconds.
   if (!isEditMode && game.value.clockStartedAt) {

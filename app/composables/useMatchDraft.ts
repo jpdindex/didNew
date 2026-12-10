@@ -198,11 +198,15 @@ function hydrateFromPayload(game: MatchState, payload: InputPayload, clientState
     lifecycleControl: game.lifecycleControl,
     participantName: game.participantName,
     recorderLevel: game.recorderLevel,
+    // Prefer a resolved roster over an older browser checkpoint. Offline
+    // recovery can still use its saved roster before a server lookup succeeds.
+    squads: game.squads?.home?.length || game.squads?.away?.length
+      ? game.squads : clientState?.squads ?? game.squads ?? { home: [], away: [] },
   }
   if (clientState?.matchId) {
     // 이미 메모리에 살아 있는 명단/배치는 빈 Draft 값으로 덮어쓰지 않는다.
     // 진행 중 화면 → 대기방 이동에서 선수 목록이 사라지는 것을 막는다.
-    const liveSquads = game.squads
+    const liveSquads = game.squads ?? { home: [], away: [] }
     const liveAssigned = game.assigned
     const sameMatch = game.matchId === clientState.matchId
 

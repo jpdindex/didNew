@@ -2038,6 +2038,21 @@ test('another analyst checkpoint cannot replace route identity or grant primary 
   assert.equal(game.recorderLevel, 'basic')
 })
 
+test('draft recovery preserves resolved match-date numbers over a stale roster checkpoint', () => {
+  const globals = { useBackendApi: () => ({ request() {} }), useLiveRoom: () => ({}) }
+  const { useMatchDraft } = load('composables/useMatchDraft.ts', globals, {
+    '~/utils/formationLayout': { assignmentsFromLineup: () => ({}), lineupOrderForSlot: () => 0 },
+  })
+  const fresh = { home: [{ playerId: 'P', no: '52', name: 'Proctor', pos: 'GK' }], away: [] }
+  const game = { matchId: 'm', team: 'home', squads: fresh, assigned: {}, cards: [], subs: [], records: [] }
+  const checkpoint = { ...game, squads: { home: [{ playerId: 'P', no: '78' }], away: [] } }
+  const payload = { gmId: 'm', side: 'H', formationKey: '4-3-3', lineup: [], records: [], cards: [],
+    inputMode: '분석', fieldSide: 'left', homeScore: 0, awayScore: 0, status: 'H1', halves: { H1: { seconds: 0 } } }
+  useMatchDraft().hydrate(game, payload, checkpoint)
+  assert.equal(game.squads.home[0].no, '52')
+  assert.equal(game.squads, fresh)
+})
+
 test('empty setup cannot erase players or block the subsequent populated setup revision', async () => {
   const env = collaborationEnvironment()
   const lineup = [{ playerId: 'one', type: 'START', slot: 'gk', order: 1 }, { playerId: 'two', type: 'BENCH', slot: 'b0', order: 1 }]

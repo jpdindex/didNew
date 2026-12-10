@@ -382,6 +382,8 @@ class ContractDoc(AuditFields):
     transferType: Literal["TRANSFER", "LOAN", "LOAN_RETURN", "FREE", "YOUTH", "RETIRE"] | None = None
     fee: int | float | None = None
     currency: str | None = None
+    sourcePlayerDocuments: list[str] | None = None
+    numberChangeRequestId: str | None = None
 
 
 class SquadEntry(SchemaModel):

@@ -2,7 +2,7 @@
 type BackendState = 'idle' | 'checking' | 'ready' | 'unavailable'
 type ImportJobState = 'idle' | 'queued' | 'preparing' | 'preflight' | 'resuming' | 'replacing' | 'writing' | 'cleaning' | 'running' | 'complete' | 'failed'
 interface ImportJob { status: ImportJobState; leagueId?: 'ALL' | 'EPL' | 'LALIGA' | null; matchesTotal: number; matchesProcessed: number; documentsTotal: number; documentsWritten: number; recordsWritten: number; percent: number; error?: string | null }
-interface PlayerUpdateJob { status: ImportJobState; rowsChecked: number; rowsByLeague?: Record<string, number>; playersProcessed: number; playersTotal: number; playersCreated: number; playersUpdated: number; contractsCreated: number; contractsUpdated: number; squadsUpdated: number; playersSkipped: number; unchanged: number; issues: { playerId: string; reason: string }[]; percent: number; error?: string | null }
+interface PlayerUpdateJob { status: ImportJobState; rowsChecked: number; rowsByLeague?: Record<string, number>; playersProcessed: number; playersTotal: number; playersCreated: number; playersUpdated: number; contractsCreated: number; contractsUpdated: number; squadsUpdated: number; playersSkipped: number; unchanged: number; issues: { playerId: string; reason: string; sourceDocuments?: string }[]; percent: number; error?: string | null }
 type Mode = 'full' | 'players'
 
 const config = useRuntimeConfig()
@@ -138,7 +138,7 @@ onUnmounted(() => { mounted = false; if (pollTimer) clearTimeout(pollTimer) })
     <section v-if="importJob" class="progress-block"><div class="progress-head"><strong>{{ importJob.percent }}%</strong><span>{{ 'rowsChecked' in importJob ? 'EPL·LALIGA' : (importJob.leagueId ?? legacyLeagueId) }} · {{ importJob.status }}</span></div><div class="progress-track"><div :style="{ width: `${importJob.percent}%` }" /></div><p>{{ progressText(importJob) }}</p></section>
     <details v-if="importJob && 'issues' in importJob && importJob.issues.length" class="progress-block">
       <summary>확인 필요 {{ importJob.playersSkipped }}건 중 {{ importJob.issues.length }}건 보기</summary>
-      <ul><li v-for="(issue, index) in importJob.issues" :key="index">{{ issue.playerId }} · {{ issue.reason }}</li></ul>
+      <ul><li v-for="(issue, index) in importJob.issues" :key="index">{{ issue.playerId }} · {{ issue.reason }}<small v-if="issue.sourceDocuments"><br>원본 문서: {{ issue.sourceDocuments }}</small></li></ul>
     </details>
     <p v-if="errorMessage" class="error">오류: {{ errorMessage }}</p>
   </section></main>

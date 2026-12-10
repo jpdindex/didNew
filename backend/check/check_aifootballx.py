@@ -3055,6 +3055,38 @@ def test_player_history_uses_did_team_start_identity_and_preserves_sentinels():
             for d in closed['documents'] if d['collection'] == 'Player'} == before
 
 
+def test_master_preserves_player_document_and_alias_when_linked_contract_dates_change():
+    evidence, setup = master_fixture()
+    evidence['player_contracts'] = {'0000000001': [
+        {'_id': 'stable-contract', 'teamId': 'E-H', 'leagueId': 'EPL',
+         'from': '2023.01.01', 'to': None, 'no': 7},
+    ]}
+    original = delivery.generate_masters(evidence, [], [], {}, setup, 'all')
+    assert original['validation_passed'], original['errors']
+    player = next(doc for doc in original['documents'] if doc['collection'] == 'Player')
+    assert player['data']['DID_CONTRACT_ID'] == 'stable-contract'
+    for doc in original['documents']:
+        values = deepcopy(doc['data'])
+        if doc['collection'] == 'Player':
+            values['p_id_old'] = 'HISTORICAL-ALIAS'
+        evidence['target_existing'].setdefault(doc['collection'], []).append({'id': doc['document_id'], 'data': values})
+    evidence['player_contracts']['0000000001'][0].update({'from': '2022.12.31', 'to': '2024.06.29', 'no': 52})
+    changed = delivery.generate_masters(evidence, [], [], {}, setup, 'all')
+    assert changed['validation_passed'], changed['errors']
+    updated = next(doc for doc in changed['documents'] if doc['collection'] == 'Player')
+    assert updated['document_id'] == player['document_id']
+    assert updated['data']['pt_begin'] == '2022.12.31' and updated['data']['pt_end'] == '2024.06.29'
+    assert updated['data']['p_id_old'] == 'HISTORICAL-ALIAS'
+
+
+def test_player_period_cannot_be_rebound_to_a_different_explicit_did_contract():
+    value = {'p_id': 1, 'PlSeason': '2026-2027', 'l_code': 'EPL',
+             't_code': 'E-H', 'pt_begin': '2026.08.01', 'DID_CONTRACT_ID': 'new-contract'}
+    row = {'id': 'original', 'data': {**value, 'DID_CONTRACT_ID': 'other-contract'}}
+    with pytest.raises(ValueError, match='different DID contract'):
+        delivery.matching_rows('Player', value, [row])
+
+
 def test_player_dtp_is_maker_plus_assister_not_paths_buildup_or_shots():
     assert delivery.player_tactical_participation(dict(DTM=2, DTA=3, DTB=9, DTS=7, DTP=11)) == 5
     assert delivery.player_tactical_participation(dict(DTM=0, DTA=0, DTB=2, DTS=1, DTP=3)) == 0

@@ -234,7 +234,13 @@ def registration_alias(evidence, player_id, season, contract):
     team = contract['teamId']
     identity = (season, player_identity(player_id, evidence.get('player_profiles', {}).get(player_id)),
                 'EPL', team, dotted_date(contract.get('from') or '0000.00.00'))
-    rows = evidence.get('_registration_reference_index', {}).get(identity)
+    linked_key = (season, identity[1], contract.get('_id'))
+    rows = evidence.get('_registration_contract_index', {}).get(linked_key) if contract.get('_id') else None
+    if rows is None and contract.get('_id'):
+        rows = [r for r in evidence.get('target_existing', {}).get('Player', [])
+                if (r['data'].get('PlSeason'), r['data'].get('p_id'), r['data'].get('DID_CONTRACT_ID')) == linked_key]
+    if not rows:
+        rows = evidence.get('_registration_reference_index', {}).get(identity)
     if rows is None:
         rows = [r for r in evidence.get('target_existing', {}).get('Player', [])
                 if natural_key('Player', r['data']) == identity]
@@ -258,10 +264,13 @@ def registration_history(evidence, player_id, season):
 
 
 def with_registration_references(evidence):
-    references = defaultdict(list)
+    references, linked = defaultdict(list), defaultdict(list)
     for row in evidence.get('target_existing', {}).get('Player', []):
         references[natural_key('Player', row['data'])].append(row)
-    return {**evidence, '_registration_reference_index': references}
+        value = row['data']
+        if value.get('DID_CONTRACT_ID'):
+            linked[(value.get('PlSeason'), value.get('p_id'), value['DID_CONTRACT_ID'])].append(row)
+    return {**evidence, '_registration_reference_index': references, '_registration_contract_index': linked}
 
 
 def player_db_projection(evidence, mapped, season):
@@ -543,8 +552,19 @@ def path_ids_equivalent(left, right):
 
 
 def matching_rows(collection, data, rows):
+    if collection == 'Player' and data.get('DID_CONTRACT_ID'):
+        linked = [row for row in rows if
+                  row['data'].get('DID_CONTRACT_ID') == data['DID_CONTRACT_ID']
+                  and row['data'].get('p_id') == data.get('p_id')
+                  and row['data'].get('PlSeason') == data.get('PlSeason')]
+        if linked:
+            return linked
     key = natural_key(collection, data)
     exact = [row for row in rows if natural_key(collection, row['data']) == key]
+    if collection == 'Player' and data.get('DID_CONTRACT_ID') and any(
+        row['data'].get('DID_CONTRACT_ID') not in (None, '', data['DID_CONTRACT_ID']) for row in exact
+    ):
+        raise ValueError('Player: existing period belongs to a different DID contract')
     if exact or collection != 'TACTIC':
         return exact
     # Only gt_id may differ. Coordinates, player, clock and action still bind.
@@ -1023,6 +1043,8 @@ def registered_player_projections(evidence, player_id, season, matches):
                 mapped[dest] = None
         mapped['pt_begin'] = dotted_date(contract.get('from') or '0000.00.00')
         mapped['pt_end'] = dotted_date(contract.get('to') or '9999.99.99')
+        if contract.get('_id'):
+            mapped['DID_CONTRACT_ID'] = contract['_id']
         mapped['p_id_old'] = registration_alias(evidence, player_id, season, contract)
         for src, dest in (('no', 'pt_num'), ('pos', 'pt_pos')):
             if src in contract and contract[src] is None:
@@ -3899,14 +3921,14 @@ def generate_masters(evidence, fixtures, aggregate_items, slots, setup, mode, *,
     destination_ids = {}
     def emit(col,data):
         key = natural_key(col,data)
-        found = indexes.get(col,{}).get(key,[])
+        found = matching_rows(col, data, target.get(col, [])) if col == 'Player' else indexes.get(col,{}).get(key,[])
         if len(found)>1:
             errors.append(f'{col}: ambiguous existing identity {key}')
             return
         ident = found[0]['id'] if found else stable_id(col,key)
         # Do not replace an unrelated document whose random ID happens to collide.
         collision = destination_ids.get(col,{}).get(ident)
-        if collision and natural_key(col,collision['data'])!=key:
+        if collision and natural_key(col,collision['data'])!=key and not (col == 'Player' and found and collision['id'] == found[0]['id']):
             errors.append(f'{col}: destination ID collision {ident}')
             return
         if found and found[0]['data'].get('uid'): data['uid']=found[0]['data']['uid']
@@ -4111,7 +4133,7 @@ MASTER_FIELDS = {
     'Manager': {'PlSeason', 'Round', 'T_Code', 'IDX_CODE', 'T_Name', 'm_id', 'Manager_EN', 'Manager_KR',
                 'Status_EN', 'Status_KR', 'gm_date', 'e_date', 'uid'},
     'Player': {'p_id', 'PlSeason', 'l_code', 't_code', 'IDX_CODE', 'pt_begin', 'pt_end', 'pt_pos', 'pt_num',
-               'p_name', 'p_name_en', 'p_name_full', 'p_birth', 'p_height', 'p_nation', 'p_foot', 'p_id_old', 'DID_PLAYER_ID', 'uid'},
+               'p_name', 'p_name_en', 'p_name_full', 'p_birth', 'p_height', 'p_nation', 'p_foot', 'p_id_old', 'DID_PLAYER_ID', 'DID_CONTRACT_ID', 'uid'},
     'playerDB': {*PLAYER_DB, 'P-17', 'DID_PLAYER_ID', 'uid'},
     'playerMST': {*(f'P-DB{n}' for n in range(1, 40)), *(f'P-KPI{n}' for n in range(42, 50)), 'uid'},
     'code': {'PlSeason', 'TCODE', 'Code', 'IDX_NAME', 'No', 'Team Code', 'POSITION', 'DID_CAVG_SLOT', 'uid'},

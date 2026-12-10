@@ -474,7 +474,11 @@ class PlayerRequestService:
                     next_ref = player.reference.collection('contracts').document('number-request-' + request_id)
                     previous_day = (date.fromisoformat(payload.changeDate) - timedelta(days=1)).isoformat().replace('-', '.')
                     tx.update(source.reference, {'to': previous_day, **player_audit})
-                    tx.create(next_ref, {**contract, 'from': target, 'no': payload.newNo,
+                    # This is a distinct history period, not an edit of the
+                    # source row attached to the preceding period.
+                    next_contract = {key: value for key, value in contract.items()
+                                     if key != 'sourcePlayerDocuments'}
+                    tx.create(next_ref, {**next_contract, 'from': target, 'no': payload.newNo,
                         'numberChangeRequestId': request_id, 'createdAt': firestore.SERVER_TIMESTAMP,
                         'createdBy': user.uid, **player_audit})
                 if active and (player.to_dict() or {}).get('currentTeamId') == payload.teamId:

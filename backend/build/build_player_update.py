@@ -24,7 +24,9 @@ PROFILE_FIELDS = {
     'p_name': 'name', 'p_name_en': 'nameEn', 'p_name_full': 'nameFull',
     'p_birth': 'birth', 'p_foot': 'foot', 'p_height': 'height', 'p_nation': 'nation',
 }
-SOURCE_FIELDS = [*PROFILE_FIELDS, 'p_id', 'DID_PLAYER_ID', 't_code', 'pt_begin', 'pt_end', 'pt_num', 'pt_pos']
+SOURCE_FIELDS = [*PROFILE_FIELDS, 'p_id', 'DID_PLAYER_ID', 'DID_CONTRACT_ID', 't_code', 'pt_begin', 'pt_end', 'pt_num', 'pt_pos']
+SOURCE_LINKS = 'sourcePlayerDocuments'
+SOURCE_TARGET = '_didContractId'
 COUNTERS = ('playersCreated', 'playersUpdated', 'contractsCreated', 'contractsUpdated', 'squadsUpdated')
 KST = timezone(timedelta(hours=9))
 logger = logging.getLogger(__name__)
@@ -109,10 +111,10 @@ def _profile(row: dict) -> dict:
     return result
 
 
-def _source_contract(row: dict, season: str, league_id: str) -> dict | None:
+def _source_contract(row: dict, season: str, league_id: str) -> dict:
     start, end = _date(row.get('pt_begin')), _date(row.get('pt_end'), open_end=True)
-    if (end and end < f'{season[:4]}-08-01') or (start and start > f'{season[-4:]}-05-31'):
-        return None
+    # PlSeason already scopes the source query. Keep every supplied history
+    # interval, including ended and future periods; never infer its boundaries.
     team = _text(row.get('t_code'))
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', team) or not start or 'pt_end' not in row:
         raise _problem('팀 코드, 계약 시작일 또는 종료일 필드가 빠졌습니다.')
@@ -120,16 +122,23 @@ def _source_contract(row: dict, season: str, league_id: str) -> dict | None:
         raise _problem('계약 종료일이 시작일보다 앞섭니다.')
     fields = {'teamId': team, 'leagueId': league_id, 'competitionType': 'league', 'from': start, 'to': end}
     number, pos = _text(row.get('pt_num')), _text(row.get('pt_pos')).upper()
-    if number and number != '0':
-        if not re.fullmatch(r'[0-9]{1,3}', number):
+    if 'pt_num' in row:
+        if number and not re.fullmatch(r'[0-9]{1,3}', number):
             raise _problem('등번호 형식이 잘못되었습니다.')
-        fields['no'] = number
-    if pos:
-        fields['pos'] = pos
+        fields['no'] = number if row['pt_num'] is not None else None
+    if 'pt_pos' in row:
+        fields['pos'] = pos if row['pt_pos'] is not None else None
+    target = _text(row.get('DID_CONTRACT_ID'))
+    if target:
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,150}', target):
+            raise _problem('DID_CONTRACT_ID 형식이 잘못되었습니다.')
+        fields[SOURCE_TARGET] = target
     return fields
 
 
 def _same(field, first, second):
+    if field == SOURCE_LINKS:
+        return set(second or ()).issubset(first or ())
     if field in {'from', 'birth'}:
         return normalize_legacy_date(first) == normalize_legacy_date(second)
     if field == 'to':
@@ -141,6 +150,9 @@ def _same(field, first, second):
 
 def _merge(target: dict, values: dict, label: str) -> None:
     for field, value in values.items():
+        if field == SOURCE_LINKS:
+            target[field] = sorted(set(target.get(field, ())) | set(value))
+            continue
         if field in target and not _same(field, target[field], value):
             raise _problem(f'{label}의 {field} 값이 Player 문서 간에 다릅니다.')
         target[field] = value
@@ -156,6 +168,76 @@ def _period(contract: dict) -> tuple[str, str]:
 
 def _current(contracts: dict, today: str) -> list[tuple[str, dict]]:
     return [(key, c) for key, c in contracts.items() if _is_club(c) and (period := _period(c))[0] and period[0] <= today <= period[1]]
+
+
+def _validate_source_periods(contracts: dict) -> None:
+    entries = list(contracts.items())
+    for index, (identity, value) in enumerate(entries):
+        start, end = _period(value)
+        for other, other_value in entries[index + 1:]:
+            other_start, other_end = _period(other_value)
+            if start <= other_end and other_start <= end:
+                raise _problem(f'원본 계약 기간이 겹칩니다: {identity[0]} / {identity[1]} / {other[0]} / {other[1]}')
+
+
+def _match_contracts(existing: dict, incoming: dict) -> dict:
+    """Use a recorded source link, or bootstrap an exact team/start identity.
+
+    Never guess that equal ends or similar periods imply the same history row.
+    Boundary corrections need an existing link; unresolved collisions are
+    reported without partially changing the player's data.
+    """
+    matches, used = {}, set()
+
+    # Source document identity survives changes to every contract value,
+    # including team and both boundaries. Keep DID document IDs stable too so
+    # squad references continue to point at the same contract history.
+    for identity, fields in incoming.items():
+        links = set(fields.get(SOURCE_LINKS) or ())
+        found = [key for key, value in existing.items() if _is_club(value)
+                 and links.intersection(value.get(SOURCE_LINKS) or ())]
+        target = fields.get(SOURCE_TARGET)
+        if target:
+            if target not in existing or not _is_club(existing[target]):
+                raise _problem(f'연결할 기존 DID 계약이 없습니다: {identity[0]} / {target}')
+            if found and found != [target]:
+                raise _problem(f'원본 문서 연결과 DID_CONTRACT_ID가 서로 다릅니다: {target}')
+            found = [target]
+        if len(found) > 1 or (found and found[0] in used):
+            raise _problem(f'원본 계약과 didNEW 계약의 연결이 중복됩니다: {identity[0]} / {identity[1]}')
+        if found:
+            matches[identity] = found[0]
+            used.add(found[0])
+
+    def same_team(fields, value):
+        return (_is_club(value) and value.get('teamId') == fields['teamId']
+                and value.get('leagueId') in {None, '', fields['leagueId']})
+
+    for identity, fields in incoming.items():
+        if identity in matches:
+            continue
+        found = [key for key, value in existing.items()
+                 if same_team(fields, value) and _same('from', value.get('from'), fields['from'])]
+        if len(found) > 1:
+            raise _problem(f'동일한 팀·시작일의 didNEW 계약이 여러 개입니다: {identity[0]} / {identity[1]}')
+        if found:
+            if found[0] in used:
+                raise _problem(f'여러 원본 계약이 같은 didNEW 계약에 연결됩니다: {found[0]}')
+            matches[identity] = found[0]
+            used.add(found[0])
+
+    claimed = set(matches.values())
+    for identity, fields in incoming.items():
+        if identity in matches:
+            continue
+        start, end = _period(fields)
+        for key, value in existing.items():
+            if key in claimed or not _is_club(value):
+                continue
+            other_start, other_end = _period(value)
+            if other_start and start <= other_end and other_start <= end:
+                raise _problem(f'기존 계약과 기간이 겹쳐 변경 이력을 식별할 수 없습니다: {identity[0]} / {identity[1]} / {key}')
+    return matches
 
 
 def _identity_fields(profile: dict) -> dict:
@@ -181,38 +263,46 @@ def _unchanged_players(db, plans: dict, season: str) -> set[str]:
     }
     if len(candidates) < PREFETCH_MIN_PLAYERS:
         return set()
-    wanted = {(pid, *key) for pid in candidates for key in plans[pid][1]}
-    teams = sorted({team for _, team, _ in wanted})
-    contracts = defaultdict(list)
-    # Use the same collection-group indexes as the team/season view. These
-    # bounds include both dot and dash dates; identity is checked after reading.
-    lower, upper = f'{season[:4]}-08-01', f'{season[-4:]}.05.31'
+    teams = sorted({team for pid in candidates for team, _ in plans[pid][1]})
+    contracts = defaultdict(dict)
     try:
         for offset in range(0, len(teams), TEAM_BATCH_SIZE):
             base = db.collection_group('contracts').where(filter=FieldFilter('teamId', 'in', teams[offset:offset + TEAM_BATCH_SIZE]))
-            fields = ['teamId', 'leagueId', 'competitionType', 'from', 'to', 'no', 'pos']
-            for operation, end in [('==', None), ('>=', lower)]:
-                query = base.where(filter=FieldFilter('to', operation, end)).where(filter=FieldFilter('from', '<=', upper)).select(fields)
-                for snap in query.stream(timeout=60):
-                    parent = snap.reference.parent.parent
-                    if parent is None or parent.parent.id != 'players' or parent.id not in candidates:
-                        continue
-                    data = snap.to_dict() or {}
-                    key = (parent.id, data.get('teamId'), normalize_legacy_date(data.get('from')))
-                    if key in wanted and _is_club(data):
-                        contracts[key].append(data)
+            fields = ['teamId', 'leagueId', 'competitionType', 'from', 'to', 'no', 'pos', SOURCE_LINKS]
+            # An old end can precede its corrected value, or be absent entirely.
+            # Read all team history using the existing teamId index before
+            # declaring historical identities absent or unchanged.
+            for snap in base.select(fields).stream(timeout=60):
+                parent = snap.reference.parent.parent
+                if parent is None or parent.parent.id != 'players' or parent.id not in candidates:
+                    continue
+                data = snap.to_dict() or {}
+                if _is_club(data):
+                    contracts[parent.id][snap.id] = data
     except FailedPrecondition:
         logger.warning('Player update contract prefetch index unavailable; using per-player transactions')
         return set()
 
-    def matches(pid, key, values):
-        current = contracts.get((pid, *key), ())
-        return len(current) == 1 and all(_same(field, current[0].get(field), value) for field, value in values.items())
+    def unchanged(pid):
+        existing, incoming = contracts[pid], plans[pid][1]
+        try:
+            matches = _match_contracts(existing, incoming)
+        except BackendError:
+            return False  # Surface the identity problem in the player transaction.
+        for identity, fields in incoming.items():
+            key = matches.get(identity)
+            if key is None:
+                return False
+            # Old season source aliases remain useful for subsequent edits.
+            if any(not _same(field, existing[key].get(field), value) for field, value in fields.items()
+                   if field != SOURCE_TARGET):
+                return False
+        return True
 
-    return {pid for pid in candidates if all(matches(pid, key, values) for key, values in plans[pid][1].items())}
+    return {pid for pid in candidates if unchanged(pid)}
 
 
-def _apply_player(db, pid: str, profile: dict, source_contracts: dict, actor: str, today: str) -> dict:
+def _apply_player(db, pid: str, profile: dict, source_contracts: dict, actor: str, today: str, *, season: str) -> dict:
     audit = {'updatedAt': firestore.SERVER_TIMESTAMP, 'updatedBy': actor}
     created = {'createdAt': firestore.SERVER_TIMESTAMP, 'createdBy': actor}
     ref = db.collection('players').document(pid)
@@ -240,24 +330,30 @@ def _apply_player(db, pid: str, profile: dict, source_contracts: dict, actor: st
         contracts = {doc.id: doc.to_dict() or {} for doc in collection.stream(transaction=tx)}
         old_current = _current(contracts, today)
         new_keys = set()
+        period_changes = set()
         changed_contract_teams = set()
+        matches = _match_contracts(contracts, source_contracts)
         for (team, start), fields in source_contracts.items():
-            matches = [key for key, c in contracts.items() if c.get('teamId') == team and _is_club(c)
-                       and c.get('leagueId') in {None, '', fields['leagueId']} and _same('from', c.get('from'), start)]
-            if len(matches) > 1:
-                raise _problem(f'동일한 팀·시작일의 didNEW 계약이 여러 개입니다: {team} / {start}')
-            if matches:
-                key = matches[0]
+            key = matches.get((team, start))
+            fields = {field: value for field, value in fields.items() if field != SOURCE_TARGET}
+            if key is not None:
                 existing = contracts[key]
+                if existing.get('teamId') != team and not db.collection('teams').document(team).get(transaction=tx).exists:
+                    raise _problem(f'변경할 didNEW 팀을 확인할 수 없습니다: {team}')
+                if SOURCE_LINKS in fields:
+                    fields = {**fields, SOURCE_LINKS: sorted(set(existing.get(SOURCE_LINKS) or ()) | set(fields[SOURCE_LINKS]))}
                 delta = {k: v for k, v in fields.items() if not _same(k, existing.get(k), v)}
                 if not delta:
                     continue
                 if delta.get('to') and '.' in _text(existing.get('to') or existing.get('from')):
                     delta['to'] = delta['to'].replace('-', '.')
                 contracts[key] = existing | delta
+                if {'from', 'to'} & delta.keys():
+                    period_changes.add(key)
                 writes.append(('set', collection.document(key), delta | audit))
                 counts['contractsUpdated'] += 1
                 changed_contract_teams.add(team)
+                changed_contract_teams.add(existing['teamId'])
             else:
                 team_ref = db.collection('teams').document(team)
                 if start == '0000-00-00' or not team_ref.get(transaction=tx).exists:
@@ -270,14 +366,14 @@ def _apply_player(db, pid: str, profile: dict, source_contracts: dict, actor: st
                 writes.append(('set', collection.document(key), fields | created | audit))
                 counts['contractsCreated'] += 1
                 changed_contract_teams.add(team)
-        for key in new_keys:
+        for key in new_keys | period_changes:
             start, end = _period(contracts[key])
             for other, existing in contracts.items():
                 if other == key or not _is_club(existing):
                     continue
                 other_start, other_end = _period(existing)
-                if other_start and start < other_end and other_start < end:
-                    raise _problem(f'신규 계약 기간이 기존 계약과 겹칩니다: {key} / {other}')
+                if other_start and start <= other_end and other_start <= end:
+                    raise _problem(f'계약 기간이 기존 계약과 겹칩니다: {key} / {other}')
 
         changed = bool(counts['contractsCreated'] or counts['contractsUpdated'])
         active = _current(contracts, today)
@@ -289,7 +385,10 @@ def _apply_player(db, pid: str, profile: dict, source_contracts: dict, actor: st
             value = current[1] if current else {}
             fields = {'currentTeamId': value.get('teamId'), 'currentNo': value.get('no'), 'currentPos': value.get('pos')}
             patch.update({k: v for k, v in fields.items() if not _same(k, player.get(k), v)})
-            for team in {c['teamId'] for _, c in old_current} - teams:
+            previous_teams = {c['teamId'] for _, c in old_current}
+            if player.get('currentTeamId'):
+                previous_teams.add(player['currentTeamId'])
+            for team in previous_teams - teams:
                 squad = db.collection('teams').document(team).collection('squad').document(pid)
                 if squad.get(transaction=tx).exists:
                     writes.append(('delete', squad, {}))
@@ -337,6 +436,7 @@ def apply_player_update(season: str, actor: str, *, on_progress: Callable[[dict]
     groups = defaultdict(list)
     ids = defaultdict(set)
     source_ids = defaultdict(set)
+    source_documents = defaultdict(list)
     source_errors = {}
     result = dict(rowsChecked=0, rowsByLeague=dict.fromkeys(PLAYER_UPDATE_LEAGUES, 0),
                   playersTotal=0, playersProcessed=0, playersSkipped=0, unchanged=0,
@@ -345,7 +445,8 @@ def apply_player_update(season: str, actor: str, *, on_progress: Callable[[dict]
     def issue(identity, error):
         result['playersSkipped'] += 1
         if len(result['issues']) < 100:
-            result['issues'].append({'playerId': identity, 'reason': error.message})
+            result['issues'].append({'playerId': identity, 'reason': error.message,
+                                     'sourceDocuments': ', '.join(source_documents.get(identity, ()))})
 
     for league_id in PLAYER_UPDATE_LEAGUES:
         query = source.collection('Player').where(filter=FieldFilter('PlSeason', '==', season)).where(filter=FieldFilter('l_code', '==', league_id)).select(SOURCE_FIELDS)
@@ -360,9 +461,11 @@ def apply_player_update(season: str, actor: str, *, on_progress: Callable[[dict]
                 continue
             ids[canonical].add(pid)
             source_ids[pid].add(canonical)
+            source_documents[pid].append(document.id)
             try:
                 contract = _source_contract(row, season, league_id)
                 if contract:
+                    contract[SOURCE_LINKS] = [f'aifootballx/Player/{document.id}']
                     groups[pid].append((row, contract))
             except BackendError as exc:
                 source_errors[pid] = exc
@@ -389,6 +492,7 @@ def apply_player_update(season: str, actor: str, *, on_progress: Callable[[dict]
             for row, fields in groups[pid]:
                 _merge(profile, _profile(row), '선수 프로필')
                 _merge(contracts.setdefault((fields['teamId'], fields['from']), {}), fields, '계약')
+            _validate_source_periods(contracts)
             plans[pid] = (profile, contracts)
         except BackendError as exc:
             issue(pid, exc)
@@ -406,7 +510,7 @@ def apply_player_update(season: str, actor: str, *, on_progress: Callable[[dict]
     today = datetime.now(KST).date().isoformat()
     last_progress = monotonic()
     with ThreadPoolExecutor(max_workers=min(UPDATE_WORKERS, len(pending))) as pool:
-        futures = {pool.submit(_apply_player, db, pid, *plans[pid], actor, today): pid for pid in pending}
+        futures = {pool.submit(_apply_player, db, pid, *plans[pid], actor, today, season=season): pid for pid in pending}
         for task in as_completed(futures):
             pid = futures[task]
             try:

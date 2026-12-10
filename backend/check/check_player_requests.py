@@ -369,7 +369,7 @@ def test_reentry_refreshes_approved_roster_without_changing_saved_lineups(db):
     data._legacy_recordings = lambda _: {}
     data._build_input_squads = lambda _: {'H': [{'playerId': 'old'}, {'playerId': 'approved'}], 'A': []}
     path = 'matches/M/inputSnapshots/squads'
-    db.documents[path] = {'schemaVersion': 3, 'source': data._input_squad_source(match), 'H': [{'playerId': 'old'}], 'A': [],
+    db.documents[path] = {'schemaVersion': 3, 'rosterPolicyVersion': 1, 'source': data._input_squad_source(match), 'H': [{'playerId': 'old'}], 'A': [],
                           'lobby': {'H': {'lineup': [{'playerId': 'old', 'slot': 'gk'}]}}}
     assert data._get_or_create_input_squads_snapshot('M', match)[1] is True
     db.documents['playerRegistrationRosterVersions/T'] = {'version': 1}
@@ -518,6 +518,15 @@ def test_number_request_only_stages_and_approval_splits_number_periods_atomicall
     after = deepcopy(db.documents)
     assert service.review(request_id, decision, manager) == approved
     assert db.documents == after
+
+
+def test_number_period_split_does_not_copy_preceding_source_identity(db, number_change):
+    db.documents['players/P/contracts/C']['sourcePlayerDocuments'] = ['aifootballx/Player/original']
+    service = PlayerRequestService(db)
+    request_id = service.submit(number_change, analyst)['id']
+    service.review(request_id, ReviewDecision(action='approve', version=1), manager)
+    assert db.documents['players/P/contracts/C']['sourcePlayerDocuments'] == ['aifootballx/Player/original']
+    assert 'sourcePlayerDocuments' not in db.documents[f'players/P/contracts/number-request-{request_id}']
 
 
 def test_number_change_can_be_requested_without_date_but_manager_must_supply_it_for_approval(db, number_change):

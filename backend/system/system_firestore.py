@@ -4,7 +4,7 @@ from collections import defaultdict
 from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from functools import lru_cache
 from hashlib import sha256
 from hmac import compare_digest
@@ -942,20 +942,30 @@ class JpdDidData:
         ]
 
     @staticmethod
-    def _contract_covers_match_date(contract: dict[str, Any], match_date: str) -> bool:
-        def date_key(value: object) -> str | None:
-            digits = "".join(re.findall(r"\d", str(value or "")))[:8]
-            return digits if len(digits) == 8 else None
+    def _contract_date_key(value: object) -> str | None:
+        raw = str(value or '').strip().replace('.', '-').replace('/', '-')
+        if raw in ('', '0000-00-00', '00000000', '9999-99-99', '99999999'):
+            return None
+        if re.fullmatch(r'\d{8}', raw):
+            raw = f'{raw[:4]}-{raw[4:6]}-{raw[6:]}'
+        return date.fromisoformat(raw).isoformat()
 
-        target = date_key(match_date)
+    @staticmethod
+    def _contract_covers_match_date(contract: dict[str, Any], match_date: str) -> bool:
+        try:
+            target = JpdDidData._contract_date_key(match_date)
+        except ValueError:
+            return False
         if target is None:
             return False
-        start = date_key(contract.get("from"))
-        end = date_key(contract.get("to"))
-        # 0000-00-00 and null mean an open-ended/unknown boundary in legacy data.
-        if start and start != "00000000" and start > target:
+        try:
+            start = JpdDidData._contract_date_key(contract.get('from'))
+            end = JpdDidData._contract_date_key(contract.get('to'))
+        except ValueError as exc:
+            raise BackendError('선수 계약의 날짜 형식을 확인하세요.', 422, 'invalid_match_contract_date') from exc
+        if start and start > target:
             return False
-        if end and end != "00000000" and end < target:
+        if end and end < target:
             return False
         return True
 
@@ -966,14 +976,18 @@ class JpdDidData:
         contracts = self.db.collection_group("contracts").where(filter=FieldFilter("teamId", "==", team_id)).limit(limit)
         for contract_snapshot in contracts.stream(retry=None, timeout=30):
             contract = contract_snapshot.to_dict() or {}
+            parent = contract_snapshot.reference.parent.parent
+            if parent is None or parent.parent.id != 'players':
+                continue
+            if league_id in {'EPL', 'LALIGA'} and contract.get('competitionType') not in {None, '', 'league'}:
+                continue
             if not self._contract_covers_match_date(contract, match_date):
                 continue
-            parent = contract_snapshot.reference.parent.parent
-            if parent is None:
-                continue
             previous = contracts_by_player.get(parent.id)
-            if previous is None or str(contract.get("from") or "") > str(previous.get("from") or ""):
-                contracts_by_player[parent.id] = contract
+            if previous is not None:
+                raise BackendError(f'경기 날짜에 유효한 선수 계약이 여러 개입니다: {parent.id} / {match_date}',
+                                   422, 'ambiguous_match_contract')
+            contracts_by_player[parent.id] = contract
 
         player_documents: dict[str, dict[str, Any]] = {}
         missing_player_ids = [player_id for player_id in contracts_by_player if player_id not in player_documents]
@@ -1358,7 +1372,7 @@ class JpdDidData:
         roster = self._input_squad_players(self.list_players_for_team(
             team_id, match_date=match.date, league_id=match.leagueId,
         ))
-        return self._merge_legacy_lineup_squad(recording, roster)
+        return roster
 
     def _legacy_lineup_snapshot(
         self,
@@ -1468,12 +1482,12 @@ class JpdDidData:
                         team_ids[side], match_date=match.date, league_id=match.leagueId,
                     ))
                 continue
-            squad = (
-                self._merge_legacy_lineup_squad(recording, seed)
-                if seed is not None
-                else self._legacy_lineup_squad(match, side, recording)  # type: ignore[arg-type]
-            )
-            lineup, issues = self._legacy_lineup_snapshot(recording, squad)
+            squad = seed if seed is not None else self._legacy_lineup_squad(match, side, recording)  # type: ignore[arg-type]
+            # Preserve recorded appearances for historical display, but do not
+            # turn a missing/expired contract into a selectable roster entry.
+            lineup, issues = self._legacy_lineup_snapshot(recording, self._merge_legacy_lineup_squad(recording, squad))
+            eligible = {player['playerId'] for player in squad}
+            issues.extend(f'contract_missing:{pid}' for pid in recording.lineup if pid not in eligible)
             squads[side] = squad
             legacy_lineups[side] = {
                 "formationKey": recording.formationKey,
@@ -1502,16 +1516,16 @@ class JpdDidData:
         home, away = document.get("H"), document.get("A")
         if (
             document.get("schemaVersion") == 3
+            and document.get('rosterPolicyVersion') == 1
             and document.get("source") == source
             and isinstance(home, list)
             and isinstance(away, list)
             and document.get('registrationRosterVersions', {key: 0 for key in roster_versions}) == roster_versions
         ):
             return {"H": home, "A": away}, True, document
-        seed_squads = {"H": home, "A": away} if (
-            document.get("source") == source and isinstance(home, list) and isinstance(away, list)
-        ) else None
-        squads = self.refresh_input_squads(gm_id, match, seed_squads=seed_squads)
+        # A version miss must resolve contracts again, including imported games.
+        # Seeding from the stale snapshot would retain its old shirt numbers.
+        squads = self.refresh_input_squads(gm_id, match)
         # A cache miss is exceptional. Read back once so the caller receives
         # the same normalized legacy lineup that subsequent lobby opens reuse.
         refreshed = reference.get(retry=None, timeout=10).to_dict() or {}
@@ -1667,6 +1681,7 @@ class JpdDidData:
         now = utc_now()
         values = {
             "schemaVersion": 3,
+            "rosterPolicyVersion": 1,
             "source": self._input_squad_source(match),
             "registrationRosterVersions": roster_versions,
             "H": squads["H"],
@@ -1697,7 +1712,7 @@ class JpdDidData:
         snapshot = reference.get(retry=None, timeout=10)
         document = snapshot.to_dict() or {}
         source = self._input_squad_source(match)
-        if document.get("schemaVersion") != 3 or document.get("source") != source:
+        if document.get("schemaVersion") != 3 or document.get('rosterPolicyVersion') != 1 or document.get("source") != source:
             self.refresh_input_squads(gm_id, match)
             snapshot = reference.get(retry=None, timeout=10)
             document = snapshot.to_dict() or {}
@@ -1770,6 +1785,7 @@ class JpdDidData:
             else:
                 ready = (
                     snapshot.get("schemaVersion") == 3
+                    and snapshot.get('rosterPolicyVersion') == 1
                     and snapshot.get("source") == self._input_squad_source(match)
                     and isinstance(snapshot.get("H"), list)
                     and isinstance(snapshot.get("A"), list)
@@ -1787,6 +1803,7 @@ class JpdDidData:
         lobby = snapshot.get("lobby") if isinstance(snapshot.get("lobby"), dict) else {}
         return (
             snapshot.get("schemaVersion") == 3
+            and snapshot.get('rosterPolicyVersion') == 1
             and snapshot.get("source") == self._input_squad_source(match)
             and all(
                 isinstance(lineups.get(side), dict)
@@ -1871,6 +1888,7 @@ class JpdDidData:
                     counts["scanned"] += 1
                 regular_snapshot_ready = (
                     current.get("schemaVersion") == 3
+                    and current.get('rosterPolicyVersion') == 1
                     and current.get("source") == self._input_squad_source(match)
                     and isinstance(current.get("H"), list)
                     and isinstance(current.get("A"), list)
