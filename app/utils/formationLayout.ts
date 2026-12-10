@@ -168,7 +168,7 @@ export const FORMATIONS: Record<string, { label: string; slots: FormationSlot[] 
 }
 
 export const GK_SLOT: FormationSlot = { x: 50, y: 94 }
-export const BENCH_COUNT = 15
+export const BENCH_COUNT = 20
 export const BENCH_IDS = Array.from({ length: BENCH_COUNT }, (_, index) => `b${index}`)
 
 /** Screen reading order: top row left→right, then each lower row left→right. */
