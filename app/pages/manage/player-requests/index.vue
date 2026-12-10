@@ -9,6 +9,9 @@ const route = useRoute()
 const manager = computed(() => canAccessManagement($auth.currentUser?.email))
 const items = ref<PlayerRegistrationRequest[]>([])
 const filter = ref('pending')
+const listTab = ref<'requests' | 'approved'>('requests')
+const approvedLeague = ref('EPL')
+const excelSelection = ref<string[]>([])
 const loading = ref(false)
 const busy = ref(false)
 const error = ref('')
@@ -29,6 +32,22 @@ const duplicates = ref<Duplicate[]>([])
 const duplicateChecked = ref(false)
 const statuses: Record<string, string> = { pending: '검토 대기', approved: '등록 완료' }
 const visible = computed(() => items.value.filter(i => !filter.value || i.status === filter.value))
+const approvedLeagues = computed(() => {
+  const ids = new Set(items.value.filter(i => i.status === 'approved' && i.requestType !== 'NUMBER_CHANGE' && i.playerId).map(i => i.payload.leagueId))
+  return [...ids].sort((a, b) => a === 'EPL' ? -1 : b === 'EPL' ? 1 : a === 'LALIGA' ? -1 : b === 'LALIGA' ? 1 : a.localeCompare(b))
+})
+const approvedByDate = computed(() => {
+  const groups = new Map<string, PlayerRegistrationRequest[]>()
+  for (const item of items.value) {
+    if (item.status !== 'approved' || item.requestType === 'NUMBER_CHANGE' || !item.playerId || item.payload.leagueId !== approvedLeague.value) continue
+    const date = item.reviewedAt ? new Date(item.reviewedAt) : null
+    const day = date && !Number.isNaN(date.getTime()) ? new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit' }).format(date) : '날짜 미상'
+    groups.set(day, [...(groups.get(day) || []), item])
+  }
+  return [...groups].sort(([a], [b]) => b.localeCompare(a)).map(([day, players]) => ({ day, players }))
+})
+const selectableApproved = computed(() => approvedByDate.value.flatMap(group => group.players).filter(item => !item.excelCompletedAt))
+watch(approvedLeagues, leagues => { if (!leagues.includes(approvedLeague.value)) approvedLeague.value = leagues[0] || 'EPL' })
 const editable = computed(() => !active.value || (manager.value && active.value.status === 'pending'))
 
 watch(form, () => { duplicates.value = []; existingPlayerId.value = ''; duplicateChecked.value = false }, { deep: true })
@@ -58,6 +77,31 @@ async function load() {
   try { items.value = (await request<{ requests: PlayerRegistrationRequest[] }>('/api/v1/player-requests')).requests }
   catch (e) { error.value = e instanceof Error ? e.message : '목록을 불러오지 못했습니다.' }
   finally { loading.value = false }
+}
+
+async function completeExcel() {
+  if (!excelSelection.value.length) return
+  busy.value = true; error.value = ''; message.value = ''
+  try {
+    await request('/api/v1/player-requests/excel-complete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ requestIds: excelSelection.value }) })
+    excelSelection.value = []
+    await load()
+    message.value = '선택한 선수의 엑셀 정리 완료 상태를 저장했습니다.'
+  } catch (e) { error.value = e instanceof Error ? e.message : '엑셀 완료 처리에 실패했습니다.' }
+  finally { busy.value = false }
+}
+
+async function deletePendingRequest() {
+  const item = active.value
+  if (!manager.value || !item || item.status !== 'pending') return
+  if (!window.confirm(`${playerLabel(item)}의 등록 요청을 삭제할까요?`)) return
+  busy.value = true; error.value = ''; message.value = ''
+  try {
+    await request(`/api/v1/player-requests/${encodeURIComponent(item.id)}`, { method: 'DELETE' })
+    editing.value = false; active.value = null
+    await load(); message.value = '등록 요청을 삭제했습니다.'
+  } catch (e) { error.value = e instanceof Error ? e.message : '요청 삭제에 실패했습니다.' }
+  finally { busy.value = false }
 }
 
 async function startNew(type: 'REGISTRATION' | 'NUMBER_CHANGE' = 'REGISTRATION') {
@@ -174,15 +218,18 @@ onMounted(async () => {
             <label v-if="duplicateChecked">등록 방식<select v-model="existingPlayerId"><option value="" :disabled="!!duplicates.length">{{ duplicates.length ? '기존 선수의 p_id를 선택하세요' : '새 선수로 등록' }}</option><option v-for="p in duplicates" :key="p.id" :value="p.id">p_id: {{ p.id }} · {{ p.nameFull }} · {{ p.name }} · {{ p.birth || '생년월일 없음' }}</option></select></label>
             <p v-if="existingPlayerId">기존 선수의 기본 정보는 유지하고, 필요한 팀 소속 정보를 연결합니다.</p>
           </div>
-          <div class="actions"><button type="submit" :disabled="busy" @click="reviewAction = 'edit'">수정 저장</button><button class="primary" type="submit" :disabled="busy || (!isNumberChange && (!duplicateChecked || (!!duplicates.length && !existingPlayerId)))" @click="reviewAction = 'approve'">승인 · DB 반영</button></div>
+          <div class="actions"><button type="button" :disabled="busy" @click="deletePendingRequest">요청 삭제</button><button type="submit" :disabled="busy" @click="reviewAction = 'edit'">수정 저장</button><button class="primary" type="submit" :disabled="busy || (!isNumberChange && (!duplicateChecked || (!!duplicates.length && !existingPlayerId)))" @click="reviewAction = 'approve'">승인 · DB 반영</button></div>
         </template>
         <div v-else-if="editable" class="actions"><button class="primary" :disabled="busy" type="submit">{{ isNumberChange ? '등번호 변경 요청 제출' : '등록 요청 제출' }}</button></div>
       </form>
     </section>
     <section class="list">
-      <div class="sectionHead"><h2>{{ manager ? '전체 등록 요청' : '내 등록 요청' }}</h2><div class="filters"><select v-model="filter"><option value="">전체 상태</option><option v-for="(label, value) in statuses" :key="value" :value="value">{{ label }}</option></select><button :disabled="busy || loading" @click="load">목록 새로고침</button></div></div>
-      <p v-if="loading">요청을 불러오는 중...</p><p v-else-if="!visible.length" class="empty">해당 상태의 요청이 없습니다.</p>
-      <button v-for="item in visible" :key="item.id" class="requestRow" :disabled="busy" @click="open(item)"><span><small class="requestKind">{{ requestLabel(item) }}</small><strong>{{ playerLabel(item) }}</strong><small>{{ item.payload.leagueId === 'LALIGA' ? '라리가' : item.leagueName }} · {{ item.payload.seasonId.slice(0, 4) }}/{{ item.payload.seasonId.slice(6) }} · {{ item.teamName }}</small><small>{{ requestDetail(item) }}</small><small>{{ item.requestedName }}</small></span><span class="badge" :class="item.status">{{ statuses[item.status] }}</span></button>
+      <div class="sectionHead"><div class="tabs"><button :class="{ selected: listTab === 'requests' }" @click="listTab = 'requests'">{{ manager ? '전체 등록 요청' : '내 등록 요청' }}</button><button v-if="manager" :class="{ selected: listTab === 'approved' }" @click="listTab = 'approved'">등록 완료 선수</button></div><div class="filters"><select v-if="listTab === 'requests'" v-model="filter"><option value="">전체 상태</option><option v-for="(label, value) in statuses" :key="value" :value="value">{{ label }}</option></select><button :disabled="busy || loading" @click="load">목록 새로고침</button></div></div>
+      <p v-if="loading">목록을 불러오는 중...</p>
+      <template v-else-if="listTab === 'requests'"><p v-if="!visible.length" class="empty">해당 상태의 요청이 없습니다.</p>
+        <button v-for="item in visible" :key="item.id" class="requestRow" :disabled="busy" @click="open(item)"><span><small class="requestKind">{{ requestLabel(item) }}</small><strong>{{ playerLabel(item) }}</strong><small>{{ item.payload.leagueId === 'LALIGA' ? '라리가' : item.leagueName }} · {{ item.payload.seasonId.slice(0, 4) }}/{{ item.payload.seasonId.slice(6) }} · {{ item.teamName }}</small><small>{{ requestDetail(item) }}</small><small>{{ item.requestedName }}</small></span><span class="badge" :class="item.status">{{ statuses[item.status] }}</span></button>
+      </template>
+      <template v-else-if="manager"><div class="tabs leagueTabs"><button v-for="league in approvedLeagues" :key="league" :class="{ selected: approvedLeague === league }" @click="approvedLeague = league; excelSelection = []">{{ league === 'LALIGA' ? '라리가' : league === 'EPL' ? '프리미어리그' : league }}</button></div><div class="excelActions"><span>{{ selectableApproved.length }}명 엑셀 정리 대기 · {{ excelSelection.length }}명 선택</span><button class="primary" :disabled="busy || !excelSelection.length" @click="completeExcel">엑셀 완료</button></div><p v-if="!approvedByDate.length" class="empty">등록 완료된 선수가 없습니다.</p><section v-for="group in approvedByDate" :key="group.day" class="dateGroup"><h3>{{ group.day }} · {{ group.players.length }}명</h3><div v-for="item in group.players" :key="item.id" class="approvedRow" :class="{ excelDone: item.excelCompletedAt }"><input v-if="!item.excelCompletedAt" v-model="excelSelection" type="checkbox" :value="item.id" :disabled="busy" :aria-label="`${playerLabel(item)} 엑셀 정리 선택`"><span v-else class="doneMark">✓</span><button class="requestRow" @click="open(item)"><span><strong>{{ playerLabel(item) }}</strong><small>p_id {{ item.playerId }} · {{ item.teamName }} · {{ item.payload.seasonId.slice(0, 4) }}/{{ item.payload.seasonId.slice(6) }}</small><small v-if="item.excelCompletedAt">엑셀 완료</small></span></button></div></section></template>
     </section>
   </main>
 </template>
@@ -191,4 +238,6 @@ onMounted(async () => {
 .reviewBox input{font:inherit;background:#202d3d;color:#edf3f9;border:1px solid #41516a;border-radius:6px;padding:9px 13px}.reviewBox>button{margin-top:12px}
 .newRequest{position:relative;flex-shrink:0}.newRequestMenu{position:absolute;right:0;top:calc(100% + 6px);z-index:10;width:210px;padding:6px;background:#19222e;border:1px solid #41516a;border-radius:8px}.newRequestMenu button{display:block;width:100%;text-align:left;border:0;background:transparent}.newRequestMenu button:hover{background:#26374b}.requestRow .requestKind{display:inline-block;color:#7ed1df;margin:0 0 8px;border:1px solid #41516a;border-radius:4px;padding:3px 7px}
 .requestsPage{box-sizing:border-box;height:800px;overflow-y:auto;background:#111820;color:#edf3f9;padding:28px;max-width:1280px;margin:auto;font-family:inherit}header,.sectionHead,.actions,.filters{display:flex;align-items:center;justify-content:space-between;gap:12px}header{align-items:flex-start}h1{font-size:24px;margin:12px 0}h2{font-size:17px}p{line-height:1.6;color:#a9b9cb}a{color:#76d4e6}button,select,textarea{font:inherit;background:#202d3d;color:#edf3f9;border:1px solid #41516a;border-radius:6px;padding:9px 13px}button{cursor:pointer}button:disabled{opacity:.5;cursor:default}.editor,.list{background:#19222e;border:1px solid #304052;border-radius:10px;padding:20px;margin-top:20px}.sectionHead{margin-bottom:16px}.actions{justify-content:flex-end;margin-top:18px}.primary{background:#167185;border-color:#48bbd2;font-weight:700}.error{color:#ffc4b9;background:#482c30;padding:12px}.success{color:#a5edc9;background:#163c33;padding:12px}.notice{color:#ffe0a4}.reviewBox{margin-top:16px;padding:16px;background:#111820;border-radius:8px}.reviewBox label{display:flex;flex-direction:column;gap:8px;margin-top:14px}.reviewBox textarea{box-sizing:border-box;width:100%}.requestRow{display:flex;justify-content:space-between;align-items:center;text-align:left;width:100%;margin-top:10px;padding:15px;gap:16px}.requestRow small{display:block;color:#b0bed0;margin-top:6px}.badge{white-space:nowrap;font-size:12px;color:#b6d6ff}.approved{color:#9ce7c4}.empty{padding:20px;text-align:center}@media(max-width:650px){.requestsPage{padding:16px}header,.sectionHead{align-items:stretch;flex-direction:column}.filters{flex-wrap:wrap}.requestRow{align-items:flex-start}.editor,.list{padding:14px}}
+.tabs{display:flex;gap:8px;flex-wrap:wrap}.tabs button.selected{background:#167185;border-color:#48bbd2;font-weight:700}.leagueTabs{margin:10px 0 18px}.dateGroup{border-top:1px solid #304052;padding-top:8px;margin-top:18px}.dateGroup h3{font-size:15px;color:#d5e4f5}
+.excelActions,.approvedRow{display:flex;align-items:center;gap:12px}.excelActions{justify-content:space-between;color:#a9b9cb}.approvedRow input{width:18px;height:18px;flex-shrink:0}.approvedRow .requestRow{margin-top:8px}.excelDone{opacity:.45}.doneMark{width:18px;text-align:center;color:#9ce7c4}
 </style>

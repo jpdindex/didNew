@@ -6,6 +6,7 @@
 
 import { collection, doc, getDocs, setDoc, Timestamp, writeBatch, type Firestore } from 'firebase/firestore'
 import type { LeagueDoc, PlayerDoc, TeamDoc } from '~/types/schema'
+import { canAccessManagement } from '~/utils/managementAccess'
 import { isTransferClubTeam } from '~/utils/transferTeamOptions'
 import {
   comparePlayerIds, fetchPlayerProfiles, fetchPlayerContracts, fetchPlayersByTeamsAndSeason, todayLabel, transferPlayer, retirePlayer, departToOtherLeague,
@@ -16,7 +17,8 @@ import {
 // 소속팀이 있어야 하니까). 우리가 안 쫓는 팀/리그로 나가는 경우에만 고른다.
 const OTHER_LEAGUE = '__OTHER_LEAGUE__'
 
-const { $db } = useNuxtApp()
+const { $db, $auth } = useNuxtApp()
+const manager = computed(() => canAccessManagement($auth.currentUser?.email))
 const { request: backendRequest } = useBackendApi()
 let newPlayerRequestId = ''
 const db = $db as Firestore
@@ -40,6 +42,10 @@ const tableSortDirection = ref<'asc' | 'desc'>('asc')
 const rows = ref<{ player: PlayerRow; contracts: PlayerContract[] }[]>([])
 const loading = ref(true)
 const loadError = ref('')
+const deleteTarget = ref<PlayerRow | null>(null)
+const deleteName = ref('')
+const deletingPlayer = ref(false)
+const deleteError = ref('')
 const nameSearch = ref('')
 const pageSize = 50
 const currentPage = ref(1)
@@ -247,6 +253,21 @@ async function loadPlayers() {
   } finally {
     if (requestId === listRequestId) loading.value = false
   }
+}
+
+async function confirmDeletePlayer() {
+  const target = deleteTarget.value
+  if (!target || deleteName.value !== target.name || !manager.value) return
+  deletingPlayer.value = true; deleteError.value = ''
+  try {
+    await backendRequest(`/api/v1/player-requests/players/${encodeURIComponent(target.id)}`, {
+      method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: deleteName.value }),
+    })
+    deleteTarget.value = null; deleteName.value = ''; allPlayersCache = null
+    closeDetail(); await loadPlayers()
+    if (nameSearch.value.trim()) await runNameSearch(nameSearch.value.trim())
+  } catch (e) { deleteError.value = e instanceof Error ? e.message : '선수를 삭제하지 못했습니다.' }
+  finally { deletingPlayer.value = false }
 }
 
 onMounted(async () => {
@@ -759,6 +780,7 @@ async function submitAddPlayer() {
                   <button @click="startEditDetail">수정</button>
                   <button class="transferBtn" @click="openTransfer">이적/등번호 변경</button>
                   <button class="retireBtn" @click="submitRetire">은퇴 처리</button>
+                  <button v-if="manager && r.player.name" class="retireBtn" @click="deleteTarget = r.player; deleteName = ''; deleteError = ''">삭제</button>
                   <button @click="closeDetail">닫기</button>
                 </template>
               </div>
@@ -869,9 +891,19 @@ async function submitAddPlayer() {
       </nav>
     </div>
   </div>
+  <div v-if="deleteTarget" class="deleteBackdrop" role="presentation" @click.self="!deletingPlayer && (deleteTarget = null)">
+    <div class="deleteDialog" role="dialog" aria-modal="true" aria-labelledby="deletePlayerTitle">
+      <h2 id="deletePlayerTitle">선수 삭제 확인</h2>
+      <p><strong>{{ deleteTarget.name }}</strong> ({{ deleteTarget.id }}) 선수와 연결된 소속·등록 요청 기록을 삭제합니다. 되돌릴 수 없습니다.</p>
+      <label>확인을 위해 선수 이름을 그대로 입력하세요<input v-model="deleteName" :disabled="deletingPlayer" :placeholder="deleteTarget.name" autocomplete="off"></label>
+      <p v-if="deleteError" class="errBanner" role="alert">{{ deleteError }}</p>
+      <div class="deleteDialogActions"><button :disabled="deletingPlayer" @click="deleteTarget = null">취소</button><button class="retireBtn" :disabled="deletingPlayer || deleteName !== deleteTarget.name" @click="confirmDeletePlayer">{{ deletingPlayer ? '삭제 중...' : '선수 삭제' }}</button></div>
+    </div>
+  </div>
 </template>
 
 <style scoped>
+.deleteBackdrop{position:fixed;inset:0;z-index:1000;background:#000b;display:grid;place-items:center;padding:16px}.deleteDialog{width:min(460px,100%);background:#19222e;border:1px solid #607086;border-radius:10px;padding:24px;color:#edf3f9;box-shadow:0 15px 50px #0008}.deleteDialog p{line-height:1.5}.deleteDialog label{display:grid;gap:8px}.deleteDialog input{font:inherit;padding:10px;background:#101820;color:#fff;border:1px solid #607086;border-radius:5px}.deleteDialogActions{display:flex;justify-content:flex-end;gap:8px;margin-top:20px}
 .page{width:1280px;height:800px;background:#0b0f17;color:#eee;padding:28px;box-sizing:border-box;overflow-y:auto}.frame{min-height:100%;border:1px solid #29313b;background:#151a21;padding:24px;box-sizing:border-box}header{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:20px;border-bottom:1px solid #29313b;padding-bottom:18px}h1{text-align:center;font-size:26px;margin:0}.back{justify-self:start;color:#9da7b3;text-decoration:none}.add{justify-self:end;background:#f0b429;border:0;padding:10px 16px;font-weight:800;border-radius:4px;cursor:pointer}
 .errBanner{margin:12px 0 0;padding:8px 12px;background:rgba(241,106,106,.12);border:1px solid rgba(241,106,106,.4);border-radius:4px;color:#f16a6a;font-size:12px}
 .addForm{margin-top:12px;padding:14px;display:flex;flex-direction:column;gap:10px;border:1px solid rgba(240,180,41,.4);border-radius:6px;background:rgba(240,180,41,.05)}

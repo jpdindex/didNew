@@ -302,6 +302,93 @@ class PlayerRequestService:
         return sorted([{'id': s.id, **(s.to_dict() or {})} for s in query.stream()],
                       key=lambda r: str(r.get('createdAt', '')), reverse=True)
 
+    def mark_excel_complete(self, request_ids: list[str], user: CurrentUser):
+        require_manager(user)
+        ids = list(dict.fromkeys(request_ids))
+        if not ids or len(ids) > 100 or any(not value or '/' in value for value in ids):
+            raise BackendError('처리할 등록 완료 선수를 1~100명 선택하세요.', 422, 'invalid_selection')
+
+        @firestore.transactional
+        def save(tx):
+            refs = [self.db.collection('playerRegistrationRequests').document(value) for value in ids]
+            snapshots = [ref.get(transaction=tx) for ref in refs]
+            for snapshot in snapshots:
+                row = snapshot.to_dict() or {}
+                if row.get('status') != 'approved' or row.get('requestType') == 'NUMBER_CHANGE' or not row.get('playerId'):
+                    raise BackendError('등록 완료된 선수만 엑셀 완료 처리할 수 있습니다.', 409, 'request_conflict')
+            for ref, snapshot in zip(refs, snapshots):
+                if not (snapshot.to_dict() or {}).get('excelCompletedAt'):
+                    tx.update(ref, {'excelCompletedAt': firestore.SERVER_TIMESTAMP, 'excelCompletedBy': user.uid})
+            return {'completed': ids}
+        return save(self.db.transaction())
+
+    def delete_request(self, request_id: str, user: CurrentUser):
+        require_manager(user)
+        if not request_id or '/' in request_id:
+            raise BackendError('요청 번호가 올바르지 않습니다.', 422, 'invalid_request_id')
+        ref = self.db.collection('playerRegistrationRequests').document(request_id)
+
+        @firestore.transactional
+        def remove(tx):
+            row = ref.get(transaction=tx).to_dict()
+            if not row:
+                raise BackendError('요청을 찾을 수 없습니다.', 404, 'not_found')
+            if row.get('status') != 'pending':
+                raise BackendError('승인된 요청은 선수 관리에서 선수를 삭제하세요.', 409, 'approved_request')
+            tx.delete(ref)
+            return {'id': request_id, 'deleted': True}
+        return remove(self.db.transaction())
+
+    def delete_player(self, player_id: str, confirmed_name: str, user: CurrentUser):
+        require_manager(user)
+        if not player_id or '/' in player_id:
+            raise BackendError('선수 번호가 올바르지 않습니다.', 422, 'invalid_player_id')
+        player_ref = self.db.collection('players').document(player_id)
+        player = player_ref.get()
+        if not player.exists:
+            raise BackendError('선수를 찾을 수 없습니다.', 404, 'not_found')
+        if not confirmed_name or confirmed_name != (player.to_dict() or {}).get('name'):
+            raise BackendError('선수 이름을 정확히 입력하세요.', 422, 'name_mismatch')
+        contracts = list(player_ref.collection('contracts').stream())
+        request_collection = self.db.collection('playerRegistrationRequests')
+        requests_by_id = {entry.id: entry for entry in request_collection.where(filter=FieldFilter('playerId', '==', player_id)).stream()}
+        requests_by_id.update({entry.id: entry for entry in request_collection.where(filter=FieldFilter('payload.playerId', '==', player_id)).stream()})
+        requests = list(requests_by_id.values())
+        state = self.db.collection('playerRegistrationState').document('numbering')
+        identities = list(state.collection('identities').where(filter=FieldFilter('playerId', '==', player_id)).stream())
+        receipts = list(state.collection('directRequests').where(filter=FieldFilter('playerId', '==', player_id)).stream())
+        team_ids = {str((player.to_dict() or {}).get('currentTeamId') or '')}
+        team_ids.update(str((entry.to_dict() or {}).get('teamId') or '') for entry in contracts)
+        squad_refs = [self.db.collection('teams').document(team_id).collection('squad').document(player_id) for team_id in team_ids if team_id]
+        revision_refs = [self.db.collection('playerRegistrationRosterVersions').document(team_id) for team_id in team_ids if team_id]
+        if 1 + len(contracts) + len(requests) + len(identities) + len(receipts) + len(squad_refs) + len(revision_refs) > 450:
+            raise BackendError('연결된 기록이 너무 많아 개별 정리가 필요합니다.', 409, 'too_many_references')
+
+        @firestore.transactional
+        def remove(tx):
+            current = player_ref.get(transaction=tx)
+            if not current.exists or (current.to_dict() or {}).get('name') != confirmed_name or current.to_dict() != player.to_dict():
+                raise BackendError('선수 정보가 변경됐습니다. 새로고침 후 다시 확인하세요.', 409, 'player_conflict')
+            linked = [ref.get(transaction=tx) for ref in [*(entry.reference for entry in contracts), *(entry.reference for entry in requests), *(entry.reference for entry in identities), *(entry.reference for entry in receipts), *squad_refs]]
+            revisions = [ref.get(transaction=tx).to_dict() or {} for ref in revision_refs]
+            counter = state.get(transaction=tx).to_dict() or {}
+            if any(not snap.exists for snap in linked[:len(contracts) + len(requests) + len(identities) + len(receipts)]):
+                raise BackendError('연결된 기록이 변경됐습니다. 다시 시도하세요.', 409, 'player_conflict')
+            for snapshot in linked[:len(contracts) + len(requests) + len(identities) + len(receipts)]:
+                tx.delete(snapshot.reference)
+            for snapshot in linked[len(contracts) + len(requests) + len(identities) + len(receipts):]:
+                if snapshot.exists:
+                    tx.delete(snapshot.reference)
+            tx.delete(player_ref)
+            for ref, revision in zip(revision_refs, revisions):
+                tx.set(ref, {'version': revision.get('version', 0) + 1}, merge=True)
+            # The allocator checks both this counter and the highest remaining
+            # numeric player ID. Rewind only when deleting the latest number.
+            if player_id.isdigit() and int(player_id) == int(counter.get('lastAssigned') or 0):
+                tx.update(state, {'lastAssigned': int(player_id) - 1})
+            return {'playerId': player_id, 'deleted': True}
+        return remove(self.db.transaction())
+
     def review(self, request_id: str, decision: ReviewDecision, user: CurrentUser):
         require_manager(user)
         ref = self.db.collection('playerRegistrationRequests').document(request_id)

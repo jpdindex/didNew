@@ -36,6 +36,8 @@ export interface PlayerRegistrationRequest {
   leagueName: string
   playerId?: string
   createdAt?: string
+  reviewedAt?: string
+  excelCompletedAt?: string
 }
 
 export interface PlayerNumberChange {

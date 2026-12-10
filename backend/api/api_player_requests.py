@@ -4,6 +4,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request, Security
 from firebase_admin import auth
+from pydantic import BaseModel, Field
 
 from backend.system.system_firestore import (
     AuthenticationError, CurrentUser, Settings, ensure_firebase_app,
@@ -52,6 +53,14 @@ def management_operator(
 ManagementOperator = Annotated[CurrentUser, Depends(management_operator)]
 
 
+class ExcelCompleteRequest(BaseModel):
+    requestIds: list[str] = Field(min_length=1, max_length=100)
+
+
+class PlayerDeleteConfirmation(BaseModel):
+    name: str
+
+
 @router.get('')
 def list_requests(user: User):
     return {'requests': PlayerRequestService().list(user)}
@@ -71,6 +80,21 @@ def duplicates(payload: PlayerDuplicateLookup, _: ManagerUser):
 @router.post('/create-player')
 def create_player(payload: DirectPlayerRegistration, user: ManagerUser):
     return PlayerRequestService().create_player(payload, user)
+
+
+@router.post('/excel-complete')
+def excel_complete(payload: ExcelCompleteRequest, user: ManagerUser):
+    return PlayerRequestService().mark_excel_complete(payload.requestIds, user)
+
+
+@router.delete('/players/{player_id}')
+def delete_player(player_id: str, confirmation: PlayerDeleteConfirmation, user: ManagerUser):
+    return PlayerRequestService().delete_player(player_id, confirmation.name, user)
+
+
+@router.delete('/{request_id}')
+def delete_request(request_id: str, user: ManagerUser):
+    return PlayerRequestService().delete_request(request_id, user)
 
 
 @router.post('/{request_id}/review')

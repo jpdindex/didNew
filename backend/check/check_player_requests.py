@@ -93,11 +93,17 @@ class Transaction:
     def update(self, ref, values):
         self.writes.append(('update', ref.path, values, True))
 
+    def delete(self, ref):
+        self.writes.append(('delete', ref.path, None, False))
+
     def commit(self):
         if self.db.fail_commit:
             raise RuntimeError('commit failed')
         changes = deepcopy(self.db.documents)
         for operation, path, values, merge in self.writes:
+            if operation == 'delete':
+                changes.pop(path, None)
+                continue
             assert operation != 'create' or path not in changes
             changes[path] = {**(changes.get(path, {}) if merge else {}), **deepcopy(values)}
         self.db.documents = changes
@@ -158,6 +164,35 @@ def test_submission_only_stages_request_and_owner_reads_only_own(db, payload):
     assert [r['id'] for r in service.list(analyst)] == [request_id]
     assert service.list(CurrentUser(uid='other', claims={})) == []
     assert len(service.list(manager)) == 1
+
+
+def test_manager_can_delete_pending_request_without_creating_player(db, payload):
+    service, request_id = submitted(db, payload)
+    with pytest.raises(BackendError):
+        service.delete_request(request_id, analyst)
+    assert service.delete_request(request_id, manager)['deleted'] is True
+    assert f'playerRegistrationRequests/{request_id}' not in db.documents
+
+
+def test_excel_completion_is_manager_only_and_persists_on_approved_request(db, payload):
+    service, request_id = submitted(db, payload)
+    with pytest.raises(BackendError):
+        service.mark_excel_complete([request_id], manager)
+    service.review(request_id, ReviewDecision(action='approve', version=1), manager)
+    with pytest.raises(BackendError):
+        service.mark_excel_complete([request_id], analyst)
+    assert service.mark_excel_complete([request_id], manager)['completed'] == [request_id]
+    assert db.documents[f'playerRegistrationRequests/{request_id}']['excelCompletedBy'] == manager.uid
+
+
+def test_delete_player_requires_name_and_removes_linked_records(db, payload):
+    service, request_id = submitted(db, payload)
+    player_id = service.review(request_id, ReviewDecision(action='approve', version=1), manager)['playerId']
+    with pytest.raises(BackendError):
+        service.delete_player(player_id, 'wrong name', manager)
+    assert service.delete_player(player_id, payload.name, manager)['deleted'] is True
+    assert not any(path.endswith(player_id) or path.startswith(f'players/{player_id}/') or path == f'playerRegistrationRequests/{request_id}' for path in db.documents)
+    assert db.documents['playerRegistrationState/numbering']['lastAssigned'] == 0
 
 
 def test_approval_atomically_creates_profile_contract_squad_and_cache_revision(db, payload):
