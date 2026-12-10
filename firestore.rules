@@ -40,6 +40,9 @@ service cloud.firestore {
     }
     match /matches/{matchId}/inputSnapshots/{document=**} { allow read: if signedIn(); }
     match /players/{document=**} { allow read: if signedIn(); allow write: if manager(); }
+    // The player list queries every players/{playerId}/contracts collection as
+    // a collection group. That query needs a collection-group-scoped read rule.
+    match /{path=**}/contracts/{contractId} { allow read: if signedIn(); }
     match /teams/{document=**} { allow read: if signedIn(); allow write: if manager(); }
     // Registration requests and revision markers are served by the authenticated
     // API. Clients cannot bypass review by writing approval or roster data.

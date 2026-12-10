@@ -725,7 +725,7 @@ async function submitAddPlayer() {
             </select>
           </label>
         </div>
-        <span>{{ (loading || searching || profileLoading) ? '불러오는 중...' : `${filteredRows.length}명` }}</span>
+        <span>{{ (loading || searching || profileLoading) ? '불러오는 중...' : loadError ? '조회 실패' : `${filteredRows.length}명` }}</span>
       </div>
 
       <div class="playerTable">
@@ -736,7 +736,7 @@ async function submitAddPlayer() {
           <button class="sortHead" :class="{ active: tableSort === 'number' }" @click="toggleTableSort('number')">등번호 <span>{{ tableSortIndicator('number') }}</span></button>
           <span>소속팀</span><span>국적</span><span>생년월일</span>
         </div>
-        <div v-if="!loading && !searching && !filteredRows.length" class="playerEmpty">조건에 맞는 선수가 없습니다.</div>
+        <div v-if="!loading && !searching && !loadError && !filteredRows.length" class="playerEmpty">조건에 맞는 선수가 없습니다.</div>
         <template v-for="r in pagedRows" :key="r.player.id">
           <div class="playerRow" :class="{ open: selectedPlayerId === r.player.id }" @click="toggleDetail(r)">
             <span class="playerIdCell">{{ r.player.id }}</span>
