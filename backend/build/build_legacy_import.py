@@ -17,6 +17,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, NamedTemporaryFile
 from typing import Any, Callable, Iterator, TextIO
 from google.api_core import retry as retries
+from firebase_admin import firestore
 from pydantic import ValidationError, BaseModel
 from backend.system.system_firestore import BackendError, JpdDidData, PROJECT_ROOT
 from backend.system.system_schema import (
@@ -501,22 +502,82 @@ class BuildLegacyImport:
         self.data = data or JpdDidData()
         self.db = self.data.db
 
-    def import_sql(self, sql: str, *, on_progress: ImportProgress | None = None) -> LegacyImportResult:
+    @staticmethod
+    def _validate_league(league_id: str) -> None:
+        if league_id not in {'ALL', 'EPL', 'LALIGA'}:
+            raise BackendError('리그는 ALL, EPL 또는 LALIGA만 선택할 수 있습니다.', 422, 'legacy_league_invalid')
+
+    @staticmethod
+    def _select_games(games: list[dict[str, Any]], league_id: str) -> list[dict[str, Any]]:
+        return games if league_id == 'ALL' else [
+            game for game in games if _string(game.get('gm_league')) == league_id
+        ]
+
+    @staticmethod
+    def _select_global_items(
+        items: list[tuple[str, dict[str, Any], bool]], games: list[dict[str, Any]],
+        league_id: str, match_player_ids: set[str],
+    ) -> list[tuple[str, dict[str, Any], bool]]:
+        if league_id == 'ALL':
+            return items
+        teams = {
+            _string(game.get(field)) for game in games
+            for field in ('gm_h_t_code', 'gm_a_t_code')
+        } - {''}
+        stadiums = {_string(game.get('gm_s_code')) for game in games} - {''}
+        contracts = {
+            path: values for path, values, _ in items
+            if path.startswith('players/') and '/contracts/' in path
+            and values.get('teamId') in teams and values.get('leagueId') in {league_id, None, ''}
+        }
+        players = match_player_ids | {path.split('/')[1] for path in contracts}
+        selected = []
+        for item in items:
+            path, values, _ = item
+            parts = path.split('/')
+            if parts[0] == 'leagues':
+                keep = parts[1] == league_id
+            elif parts[0] == 'seasons':
+                keep = values.get('leagueId') == league_id
+            elif parts[0] == 'stadiums':
+                keep = parts[1] in stadiums
+            elif parts[0] == 'teams':
+                keep = parts[1] in teams and (len(parts) == 2 or parts[2] == 'seasons'
+                    or (parts[2] == 'squad' and
+                        f"players/{parts[3]}/contracts/{values.get('contractId')}" in contracts))
+            elif parts[0] == 'players':
+                keep = parts[1] in players and (len(parts) == 2 or path in contracts)
+            else:
+                keep = False
+            if keep:
+                if parts[0] == 'teams' and len(parts) == 4 and parts[2] == 'seasons':
+                    # A league-scoped run must keep competitions imported earlier.
+                    selected.append((path, {
+                        **values, 'competitionIds': firestore.ArrayUnion(values['competitionIds']),
+                    }, True))
+                else:
+                    selected.append(item)
+        return selected
+
+    def import_sql(self, sql: str, *, league_id: str = 'ALL', on_progress: ImportProgress | None = None) -> LegacyImportResult:
         # Compatibility for callers with an existing string; HTTP/CLI use the
         # file entry point and never allocate a full SQL string.
         with NamedTemporaryFile(suffix=".sql", delete=False) as source:
             path = Path(source.name)
             source.write(sql.encode("utf-8"))
         try:
-            return self.import_file(path, on_progress=on_progress)
+            return self.import_file(path, league_id=league_id, on_progress=on_progress)
         finally:
             path.unlink(missing_ok=True)
 
-    def import_file(self, path: Path, *, on_progress: ImportProgress | None = None) -> LegacyImportResult:
+    def import_file(self, path: Path, *, league_id: str = 'ALL', on_progress: ImportProgress | None = None) -> LegacyImportResult:
+        self._validate_league(league_id)
         if on_progress:
             on_progress("preparing", 0, 0, 0, 0)
         digest = hashlib.sha256()
         digest.update(f"{IMPORTER_CHECKPOINT_VERSION}\n".encode())
+        if league_id != 'ALL':
+            digest.update(f"league={league_id}\n".encode())
         with path.open(encoding="utf-8-sig") as source:
             while chunk := source.read(64 * 1024):
                 digest.update(chunk.encode("utf-8"))
@@ -527,16 +588,16 @@ class BuildLegacyImport:
                 _log_import_memory("parse_start")
                 stage.load(path)
                 _log_import_memory("parse_complete")
-                return self._import_staged(stage, directory, digest.hexdigest(), on_progress)
+                return self._import_staged(stage, directory, digest.hexdigest(), on_progress, league_id)
             finally:
                 stage.close()
 
     def _import_staged(
         self, stage: _LegacyDiskStage, directory: Path, dump_hash: str,
-        on_progress: ImportProgress | None,
+        on_progress: ImportProgress | None, league_id: str,
     ) -> LegacyImportResult:
         shared = stage.tables(shared=True)
-        games = _rows(shared.get("ff_game"))
+        games = self._select_games(_rows(shared.get("ff_game")), league_id)
         if not games:
             raise BackendError("SQL dump must include ff_game rows", status_code=422, code="legacy_games_missing")
         if on_progress:
@@ -550,12 +611,17 @@ class BuildLegacyImport:
         shared.pop("ff_game", None)
         document_counts: dict[str, int] = {}
         record_count = 0
+        match_player_ids: set[str] = set()
         # Validate every match before ANY Firestore write, retaining prepared
         # payloads on disk rather than keeping the whole season in RAM.
         for index, gm_id in enumerate(ordered_gm_ids):
             tables = {**shared, **stage.tables(gm_id=gm_id)}
             items, _, records = self._build_items(tables, _rows(tables.get("ff_game")))
             documents = self._expected_match_documents(items)
+            match_player_ids.update(
+                str(document.get('playerId')) for document in documents.values()
+                if document.get('playerId')
+            )
             self._preflight_import(documents, check_connection=index == 0)
             document_counts[gm_id] = len(documents)
             record_count += records
@@ -565,6 +631,7 @@ class BuildLegacyImport:
             _log_import_memory("match_preflight_complete", gm_id)
             if on_progress:
                 on_progress("preflight", len(ordered_gm_ids), index + 1, 0, 0)
+        global_items = self._select_global_items(global_items, games, league_id, match_player_ids)
         del shared, games
         documents_total = len(global_items) + sum(document_counts.values())
         logger.info("SQL legacy import stage=preflight complete matches=%s documents=%s records=%s", len(gm_ids), documents_total, record_count)
@@ -743,15 +810,16 @@ class BuildLegacyImport:
                     ) from exc
                 time.sleep(attempt)
 
-    def build_expected_match_documents(self, sql: str) -> tuple[dict[str, dict[str, Any]], set[str], int]:
+    def build_expected_match_documents(self, sql: str, *, league_id: str = 'ALL') -> tuple[dict[str, dict[str, Any]], set[str], int]:
         """Build the exact match-tree documents an import would write, without Firestore I/O.
 
         The verifier uses this to compare an uploaded SQL dump against an
         already-imported match tree.  It must stay on the same conversion path
         as ``import_sql`` while never calling its delete or write phases.
         """
+        self._validate_league(league_id)
         tables = parse_sql_dump(sql)
-        games = _rows(tables.get("ff_game"))
+        games = self._select_games(_rows(tables.get("ff_game")), league_id)
         if not games:
             raise BackendError("SQL dump must include ff_game rows", status_code=422, code="legacy_games_missing")
         unsupported = [name for name, table in tables.items() if name in SUPPORTED_TABLES and table.columns is None]
@@ -1603,8 +1671,8 @@ class LegacyFirestoreImportAudit:
     def __init__(self, data: JpdDidData | None = None) -> None:
         self.data = data or JpdDidData()
 
-    def verify(self, sql: str, *, on_progress: AuditProgress | None = None) -> dict[str, Any]:
-        expected_documents, gm_ids, record_count = BuildLegacyImport(self.data).build_expected_match_documents(sql)
+    def verify(self, sql: str, *, league_id: str = 'ALL', on_progress: AuditProgress | None = None) -> dict[str, Any]:
+        expected_documents, gm_ids, record_count = BuildLegacyImport(self.data).build_expected_match_documents(sql, league_id=league_id)
         if not gm_ids:
             raise BackendError("SQL dump has no valid gm_id", status_code=422, code="legacy_games_missing")
         expected_by_match: dict[str, list[str]] = defaultdict(list)

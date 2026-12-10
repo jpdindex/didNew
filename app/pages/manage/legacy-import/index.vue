@@ -1,8 +1,8 @@
 <script setup lang="ts">
 type BackendState = 'idle' | 'checking' | 'ready' | 'unavailable'
 type ImportJobState = 'idle' | 'queued' | 'preparing' | 'preflight' | 'resuming' | 'replacing' | 'writing' | 'cleaning' | 'running' | 'complete' | 'failed'
-interface ImportJob { status: ImportJobState; matchesTotal: number; matchesProcessed: number; documentsTotal: number; documentsWritten: number; recordsWritten: number; percent: number; error?: string | null }
-interface PlayerUpdateJob { status: ImportJobState; rowsChecked: number; playersProcessed: number; playersTotal: number; playersCreated: number; playersUpdated: number; contractsCreated: number; contractsUpdated: number; squadsUpdated: number; playersSkipped: number; unchanged: number; issues: { playerId: string; reason: string }[]; percent: number; error?: string | null }
+interface ImportJob { status: ImportJobState; leagueId?: 'ALL' | 'EPL' | 'LALIGA' | null; matchesTotal: number; matchesProcessed: number; documentsTotal: number; documentsWritten: number; recordsWritten: number; percent: number; error?: string | null }
+interface PlayerUpdateJob { status: ImportJobState; rowsChecked: number; rowsByLeague?: Record<string, number>; playersProcessed: number; playersTotal: number; playersCreated: number; playersUpdated: number; contractsCreated: number; contractsUpdated: number; squadsUpdated: number; playersSkipped: number; unchanged: number; issues: { playerId: string; reason: string }[]; percent: number; error?: string | null }
 type Mode = 'full' | 'players'
 
 const config = useRuntimeConfig()
@@ -11,6 +11,7 @@ const paths = { full: '/api/v1/legacy-import', players: '/api/v1/legacy-import/p
 const koreaNow = new Date(Date.now() + 9 * 60 * 60 * 1000)
 const seasonYear = koreaNow.getUTCFullYear() - (koreaNow.getUTCMonth() < 7 ? 1 : 0)
 const season = ref(`${seasonYear}-${seasonYear + 1}`)
+const legacyLeagueId = ref<'ALL' | 'EPL' | 'LALIGA'>('ALL')
 const selectedFile = ref<File | null>(null)
 const backendUrl = ref('')
 const localApiKey = ref('')
@@ -64,7 +65,7 @@ function selectFile(event: Event) {
   importJob.value = null; errorMessage.value = ''
 }
 function progressText(job: ImportJob | PlayerUpdateJob) {
-  if ('rowsChecked' in job) return `Player 문서 ${job.rowsChecked}건 · 선수 ${job.playersProcessed}/${job.playersTotal}명 · 신규 선수 ${job.playersCreated}명 · 선수 갱신 ${job.playersUpdated}명 · 신규 계약 ${job.contractsCreated}건 · 계약 갱신 ${job.contractsUpdated}건 · 팀 명단 ${job.squadsUpdated}건 · 변경 없음 ${job.unchanged}명 · 확인 필요 ${job.playersSkipped}건`
+  if ('rowsChecked' in job) return `Player 문서 ${job.rowsChecked}건 (EPL ${job.rowsByLeague?.EPL ?? 0} · 라리가 ${job.rowsByLeague?.LALIGA ?? 0}) · 선수 ${job.playersProcessed}/${job.playersTotal}명 · 신규 선수 ${job.playersCreated}명 · 선수 갱신 ${job.playersUpdated}명 · 신규 계약 ${job.contractsCreated}건 · 계약 갱신 ${job.contractsUpdated}건 · 팀 명단 ${job.squadsUpdated}건 · 변경 없음 ${job.unchanged}명 · 확인 필요 ${job.playersSkipped}건`
   return `경기 ${job.matchesProcessed} / ${job.matchesTotal} · 문서 ${job.documentsWritten} / ${job.documentsTotal}`
 }
 async function readStatus() {
@@ -94,8 +95,13 @@ async function startImport() {
   if (backendState.value !== 'ready' && !(await checkBackend())) { busy.value = false; return }
   const headers = { 'X-Swagger-Key': localApiKey.value }
   const body = new FormData()
-  if (mode.value === 'players') body.append('season', season.value.trim())
-  else body.append('dump', file!)
+  if (mode.value === 'players') {
+    body.append('season', season.value.trim())
+  }
+  else {
+    body.append('dump', file!)
+    body.append('leagueId', legacyLeagueId.value)
+  }
   try {
     const response = await fetch(`${backendUrl.value}${paths[mode.value]}`, { method: 'POST', headers, body })
     if (!response.ok) throw new Error(await response.text())
@@ -115,16 +121,21 @@ onUnmounted(() => { mounted = false; if (pollTimer) clearTimeout(pollTimer) })
       <button type="button" :aria-pressed="mode === 'players'" :disabled="busy || backendState === 'checking'" @click="selectMode('players')">선수·계약 업데이트</button>
     </div>
     <p v-if="mode === 'full'">덤프에 포함된 경기와 기준 데이터를 이관합니다.</p>
-    <p v-else>aifootballx Player의 선택 시즌 EPL 선수와 계약을 읽어 didNEW에 신규 및 변경분을 적용합니다.</p>
+    <p v-else>aifootballx Player의 선택 시즌 EPL·라리가 선수와 계약을 읽어 didNEW에 신규 및 변경분을 적용합니다.</p>
     <div class="form-row">
-      <label v-if="mode === 'full'"><span>SQL 파일</span><input type="file" accept=".sql,.txt" :disabled="busy" @change="selectFile"></label>
-      <label v-else><span>EPL 시즌</span><input v-model="season" placeholder="2026-2027" :disabled="busy" maxlength="9"></label>
+      <template v-if="mode === 'full'">
+        <label><span>리그</span><select v-model="legacyLeagueId" :disabled="busy"><option value="ALL">전체</option><option value="EPL">프리미어리그</option><option value="LALIGA">라리가</option></select></label>
+        <label><span>SQL 파일</span><input type="file" accept=".sql,.txt" :disabled="busy" @change="selectFile"></label>
+      </template>
+      <template v-else>
+        <label><span>시즌</span><input v-model="season" placeholder="2026-2027" :disabled="busy" maxlength="9"></label>
+      </template>
       <label class="key-field"><span>Swagger API 키</span><div><input v-model="localApiKey" :type="apiKeyVisible ? 'text' : 'password'" autocomplete="off" :disabled="busy"><button type="button" class="icon-button" :aria-label="apiKeyVisible ? '키 숨기기' : '키 보기'" @click="apiKeyVisible = !apiKeyVisible">{{ apiKeyVisible ? '숨기기' : '보기' }}</button></div></label>
       <button class="run-button" :disabled="busy || (mode === 'full' && !selectedFile) || backendState === 'checking'" @click="startImport">{{ busy ? '실행 중...' : mode === 'players' ? '선수 업데이트 실행' : '이관 실행' }}</button>
     </div>
     <p v-if="selectedFile" class="file-name">선택 파일: {{ selectedFile.name }}</p>
     <p class="backend-status" :class="backendState">{{ statusMessage }}</p>
-    <section v-if="importJob" class="progress-block"><div class="progress-head"><strong>{{ importJob.percent }}%</strong><span>{{ importJob.status }}</span></div><div class="progress-track"><div :style="{ width: `${importJob.percent}%` }" /></div><p>{{ progressText(importJob) }}</p></section>
+    <section v-if="importJob" class="progress-block"><div class="progress-head"><strong>{{ importJob.percent }}%</strong><span>{{ 'rowsChecked' in importJob ? 'EPL·LALIGA' : (importJob.leagueId ?? legacyLeagueId) }} · {{ importJob.status }}</span></div><div class="progress-track"><div :style="{ width: `${importJob.percent}%` }" /></div><p>{{ progressText(importJob) }}</p></section>
     <details v-if="importJob && 'issues' in importJob && importJob.issues.length" class="progress-block">
       <summary>확인 필요 {{ importJob.playersSkipped }}건 중 {{ importJob.issues.length }}건 보기</summary>
       <ul><li v-for="(issue, index) in importJob.issues" :key="index">{{ issue.playerId }} · {{ issue.reason }}</li></ul>
@@ -139,8 +150,8 @@ onUnmounted(() => { mounted = false; if (pollTimer) clearTimeout(pollTimer) })
 .mode-options { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 20px; }
 .mode-options button { padding: 10px 15px; border: 1px solid #344154; background: #111a2b; color: #e7edf5; cursor: pointer; }
 .mode-options button[aria-pressed="true"] { background: #163429; border-color: #3aa675; color: #b6f6d2; }
-.back-link { float: right; color: #aeb8c6; text-decoration: none; }.form-row { display: grid; grid-template-columns: minmax(260px, 1fr) minmax(240px, .65fr) auto; gap: 16px; margin-top: 28px; align-items: end; } label { display: grid; gap: 8px; color: #cbd4df; font-size: 14px; }
-input { width: 100%; box-sizing: border-box; min-height: 40px; border: 1px solid #344154; background: #111a2b; color: #edf3fb; padding: 8px 10px; }.key-field > div { display: flex; }.key-field input { border-right: 0; }.icon-button { min-width: 58px; border: 1px solid #344154; background: #172237; color: #cbd4df; cursor: pointer; }
+.back-link { float: right; color: #aeb8c6; text-decoration: none; }.form-row { display: grid; grid-template-columns: repeat(2, minmax(180px, 1fr)) minmax(240px, .65fr) auto; gap: 16px; margin-top: 28px; align-items: end; } label { display: grid; gap: 8px; color: #cbd4df; font-size: 14px; }
+input, select { width: 100%; box-sizing: border-box; min-height: 40px; border: 1px solid #344154; background: #111a2b; color: #edf3fb; padding: 8px 10px; }.key-field > div { display: flex; }.key-field input { border-right: 0; }.icon-button { min-width: 58px; border: 1px solid #344154; background: #172237; color: #cbd4df; cursor: pointer; }
 .run-button { min-height: 40px; border: 0; padding: 0 18px; background: #13854a; color: white; font-weight: 700; cursor: pointer; }button:disabled, input:disabled { opacity: .55; cursor: not-allowed; }.file-name, .backend-status, .error, .progress-block { margin: 18px 0 0; padding: 14px; background: #111720; border: 1px solid #202a39; }.backend-status.ready { color: #66df9a; }.backend-status.unavailable, .error { color: #ffb4aa; }
 .progress-head { display: flex; justify-content: space-between; }.progress-track { height: 8px; margin: 12px 0; background: #263244; overflow: hidden; }.progress-track div { height: 100%; background: #24b661; transition: width .2s ease; }@media (max-width: 760px) { .page-shell { padding: 24px 14px; }.form-row { grid-template-columns: 1fr; }.back-link { float: none; display: inline-block; margin-bottom: 18px; } }
 </style>

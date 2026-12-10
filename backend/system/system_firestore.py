@@ -1721,6 +1721,7 @@ class JpdDidData:
         self,
         *,
         season_id: str,
+        league_id: str | None = None,
         from_gm_id: str | None = None,
         to_gm_id: str | None = None,
         limit: int | None = None,
@@ -1740,6 +1741,8 @@ class JpdDidData:
             if (from_gm_id is None or snapshot.id >= from_gm_id)
             and (to_gm_id is None or snapshot.id <= to_gm_id)
         ]
+        if league_id is not None:
+            matches = [item for item in matches if item[1].leagueId == league_id]
         matches.sort(key=lambda item: item[0])
         return matches[:limit] if limit is not None else matches
 
@@ -1747,13 +1750,14 @@ class JpdDidData:
         self,
         *,
         season_id: str,
+        league_id: str | None = None,
         from_gm_id: str | None = None,
         to_gm_id: str | None = None,
     ) -> dict[str, int]:
         """Count usable fast lobby snapshots for an explicit season scope."""
         counts = {"matched": 0, "legacy": 0, "ready": 0, "missing": 0}
         matches = self._legacy_snapshot_matches(
-            season_id=season_id, from_gm_id=from_gm_id, to_gm_id=to_gm_id,
+            season_id=season_id, league_id=league_id, from_gm_id=from_gm_id, to_gm_id=to_gm_id,
         )
         recordings_by_match, snapshots_by_match = self._legacy_snapshot_state(matches)
         for gm_id, match in matches:
@@ -1833,6 +1837,7 @@ class JpdDidData:
         self,
         *,
         season_id: str,
+        league_id: str | None = None,
         from_gm_id: str | None = None,
         to_gm_id: str | None = None,
         limit: int | None = None,
@@ -1845,7 +1850,7 @@ class JpdDidData:
         schedule/lobby summary document are created together.
         """
         matches = self._legacy_snapshot_matches(
-            season_id=season_id, from_gm_id=from_gm_id, to_gm_id=to_gm_id, limit=limit,
+            season_id=season_id, league_id=league_id, from_gm_id=from_gm_id, to_gm_id=to_gm_id, limit=limit,
         )
         counts = {"matched": len(matches), "processed": 0, "scanned": 0, "created": 0, "unchanged": 0, "failed": 0}
         recordings_by_match, snapshots_by_match = self._legacy_snapshot_state(matches)
@@ -1885,7 +1890,7 @@ class JpdDidData:
                 counts["processed"] += 1
                 if on_progress is not None:
                     on_progress(dict(counts))
-        if not from_gm_id and not to_gm_id and limit is None and counts["failed"] == 0:
+        if league_id is None and not from_gm_id and not to_gm_id and limit is None and counts["failed"] == 0:
             self._input_summary_backfill_reference(season_id).set({
                 "seasonId": season_id,
                 "complete": True,

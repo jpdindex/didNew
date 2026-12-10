@@ -1,4 +1,4 @@
-"""Synchronize EPL player and contract changes from aifootballx Player."""
+"""Synchronize league player and contract changes from aifootballx Player."""
 from __future__ import annotations
 
 from collections import defaultdict
@@ -32,6 +32,7 @@ PROFILE_BATCH_SIZE = 150
 TEAM_BATCH_SIZE = 25
 PREFETCH_MIN_PLAYERS = 32
 UPDATE_WORKERS = 8
+PLAYER_UPDATE_LEAGUES = ('EPL', 'LALIGA')
 
 
 def _problem(message: str) -> BackendError:
@@ -108,7 +109,7 @@ def _profile(row: dict) -> dict:
     return result
 
 
-def _source_contract(row: dict, season: str) -> dict | None:
+def _source_contract(row: dict, season: str, league_id: str) -> dict | None:
     start, end = _date(row.get('pt_begin')), _date(row.get('pt_end'), open_end=True)
     if (end and end < f'{season[:4]}-08-01') or (start and start > f'{season[-4:]}-05-31'):
         return None
@@ -117,7 +118,7 @@ def _source_contract(row: dict, season: str) -> dict | None:
         raise _problem('팀 코드, 계약 시작일 또는 종료일 필드가 빠졌습니다.')
     if end and end < start:
         raise _problem('계약 종료일이 시작일보다 앞섭니다.')
-    fields = {'teamId': team, 'leagueId': 'EPL', 'competitionType': 'league', 'from': start, 'to': end}
+    fields = {'teamId': team, 'leagueId': league_id, 'competitionType': 'league', 'from': start, 'to': end}
     number, pos = _text(row.get('pt_num')), _text(row.get('pt_pos')).upper()
     if number and number != '0':
         if not re.fullmatch(r'[0-9]{1,3}', number):
@@ -198,7 +199,7 @@ def _unchanged_players(db, plans: dict, season: str) -> set[str]:
                         continue
                     data = snap.to_dict() or {}
                     key = (parent.id, data.get('teamId'), normalize_legacy_date(data.get('from')))
-                    if key in wanted and _is_club(data) and data.get('leagueId') in {None, '', 'EPL'}:
+                    if key in wanted and _is_club(data):
                         contracts[key].append(data)
     except FailedPrecondition:
         logger.warning('Player update contract prefetch index unavailable; using per-player transactions')
@@ -239,9 +240,10 @@ def _apply_player(db, pid: str, profile: dict, source_contracts: dict, actor: st
         contracts = {doc.id: doc.to_dict() or {} for doc in collection.stream(transaction=tx)}
         old_current = _current(contracts, today)
         new_keys = set()
+        changed_contract_teams = set()
         for (team, start), fields in source_contracts.items():
             matches = [key for key, c in contracts.items() if c.get('teamId') == team and _is_club(c)
-                       and c.get('leagueId') in {None, '', 'EPL'} and _same('from', c.get('from'), start)]
+                       and c.get('leagueId') in {None, '', fields['leagueId']} and _same('from', c.get('from'), start)]
             if len(matches) > 1:
                 raise _problem(f'동일한 팀·시작일의 didNEW 계약이 여러 개입니다: {team} / {start}')
             if matches:
@@ -255,6 +257,7 @@ def _apply_player(db, pid: str, profile: dict, source_contracts: dict, actor: st
                 contracts[key] = existing | delta
                 writes.append(('set', collection.document(key), delta | audit))
                 counts['contractsUpdated'] += 1
+                changed_contract_teams.add(team)
             else:
                 team_ref = db.collection('teams').document(team)
                 if start == '0000-00-00' or not team_ref.get(transaction=tx).exists:
@@ -266,6 +269,7 @@ def _apply_player(db, pid: str, profile: dict, source_contracts: dict, actor: st
                 new_keys.add(key)
                 writes.append(('set', collection.document(key), fields | created | audit))
                 counts['contractsCreated'] += 1
+                changed_contract_teams.add(team)
         for key in new_keys:
             start, end = _period(contracts[key])
             for other, existing in contracts.items():
@@ -305,11 +309,20 @@ def _apply_player(db, pid: str, profile: dict, source_contracts: dict, actor: st
             counts['playersUpdated'] += 1
         if patch:
             writes.append(('set', ref, patch | audit))
+        # Match input keeps a per-fixture squad snapshot. Invalidate affected
+        # teams so existing fixtures pick up changed contracts and names.
+        if 'name' in patch:
+            changed_contract_teams.update(
+                c['teamId'] for c in contracts.values() if _is_club(c)
+            )
         for action, document, values in writes:
             if action == 'delete':
                 tx.delete(document)
             else:
                 tx.set(document, values, merge=True)
+        for team in changed_contract_teams:
+            revision = db.collection('playerRegistrationRosterVersions').document(team)
+            tx.set(revision, {'version': firestore.Increment(1)}, merge=True)
         return counts
 
     return apply(db.transaction())
@@ -321,12 +334,12 @@ def apply_player_update(season: str, actor: str, *, on_progress: Callable[[dict]
     db = db if db is not None else get_firestore_client()
     if source.project != 'aifootballx' or db.project != 'jpd-did':
         raise _problem('aifootballx와 jpd-did 프로젝트 설정을 확인하세요.')
-    query = source.collection('Player').where(filter=FieldFilter('PlSeason', '==', season)).where(filter=FieldFilter('l_code', '==', 'EPL')).select(SOURCE_FIELDS)
     groups = defaultdict(list)
     ids = defaultdict(set)
     source_ids = defaultdict(set)
     source_errors = {}
-    result = dict(rowsChecked=0, playersTotal=0, playersProcessed=0, playersSkipped=0, unchanged=0,
+    result = dict(rowsChecked=0, rowsByLeague=dict.fromkeys(PLAYER_UPDATE_LEAGUES, 0),
+                  playersTotal=0, playersProcessed=0, playersSkipped=0, unchanged=0,
                   fastPathUnchanged=0, issues=[], **dict.fromkeys(COUNTERS, 0))
 
     def issue(identity, error):
@@ -334,24 +347,27 @@ def apply_player_update(season: str, actor: str, *, on_progress: Callable[[dict]
         if len(result['issues']) < 100:
             result['issues'].append({'playerId': identity, 'reason': error.message})
 
-    for document in query.stream(timeout=120):
-        result['rowsChecked'] += 1
-        row = document.to_dict() or {}
-        try:
-            canonical, pid = _player_id(row)
-        except BackendError as exc:
-            issue(document.id, exc)
-            continue
-        ids[canonical].add(pid)
-        source_ids[pid].add(canonical)
-        try:
-            contract = _source_contract(row, season)
-            if contract:
-                groups[pid].append((row, contract))
-        except BackendError as exc:
-            source_errors[pid] = exc
+    for league_id in PLAYER_UPDATE_LEAGUES:
+        query = source.collection('Player').where(filter=FieldFilter('PlSeason', '==', season)).where(filter=FieldFilter('l_code', '==', league_id)).select(SOURCE_FIELDS)
+        for document in query.stream(timeout=120):
+            result['rowsChecked'] += 1
+            result['rowsByLeague'][league_id] += 1
+            row = document.to_dict() or {}
+            try:
+                canonical, pid = _player_id(row)
+            except BackendError as exc:
+                issue(document.id, exc)
+                continue
+            ids[canonical].add(pid)
+            source_ids[pid].add(canonical)
+            try:
+                contract = _source_contract(row, season, league_id)
+                if contract:
+                    groups[pid].append((row, contract))
+            except BackendError as exc:
+                source_errors[pid] = exc
     if not result['rowsChecked']:
-        raise _problem(f'{season} EPL Player 문서가 없습니다.')
+        raise _problem(f'{season} EPL/LALIGA Player 문서가 없습니다.')
     for aliases in ids.values():
         if len(aliases) > 1:
             for pid in aliases:

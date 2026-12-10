@@ -200,6 +200,47 @@ def test_streaming_import_matches_original_conversion(tmp_path, monkeypatch):
     assert not list((tmp_path / "checkpoints").glob("*.json"))
 
 
+def test_league_scoped_import_and_verify_only_select_requested_matches(tmp_path, monkeypatch):
+    monkeypatch.setattr(legacy, "CHECKPOINT_DIRECTORY", tmp_path / "checkpoints")
+    source = tmp_path / "input.sql"
+    _write_streaming_dump(source)
+    source.write_text(source.read_text(encoding="utf-8").replace("'UCL'", "'LALIGA'"), encoding="utf-8")
+    importer = _OfflineLegacyImporter()
+    result = importer.import_file(source, league_id="LALIGA")
+    assert result.matches_replaced == 1
+    assert "matches/20262027m0001" in importer.written
+    assert "matches/20262027m0000" not in importer.written
+    assert "matches/20262027m0002" not in importer.written
+    assert "players/P1/contracts/HOME_2020-01-01" not in importer.written
+    assert "teams/HOME/squad/P1" not in importer.written
+    assert "players/P1" in importer.written
+    expected, gm_ids, records = importer.build_expected_match_documents(
+        source.read_text(encoding="utf-8"), league_id="LALIGA"
+    )
+    assert gm_ids == {"20262027m0001"}
+    assert records == 5
+    assert all(path.startswith("matches/20262027m0001") for path in expected)
+
+
+def test_legacy_swagger_operations_expose_league_selection():
+    from backend.app import app
+
+    schema = app.openapi()
+    cases = {
+        '/api/v1/legacy-import': ('multipart/form-data', ['ALL', 'EPL', 'LALIGA']),
+        '/api/v1/legacy-import/verify': ('multipart/form-data', ['ALL', 'EPL', 'LALIGA']),
+        '/api/v1/legacy-import/snapshot-backfill': ('application/x-www-form-urlencoded', ['ALL', 'EPL', 'LALIGA']),
+    }
+    for path, (content_type, leagues) in cases.items():
+        reference = schema['paths'][path]['post']['requestBody']['content'][content_type]['schema']['$ref']
+        form = schema['components']['schemas'][reference.rsplit('/', 1)[1]]
+        assert form['properties']['leagueId']['enum'] == leagues
+    player_path = '/api/v1/legacy-import/player-update'
+    reference = schema['paths'][player_path]['post']['requestBody']['content']['application/x-www-form-urlencoded']['schema']['$ref']
+    player_form = schema['components']['schemas'][reference.rsplit('/', 1)[1]]
+    assert 'leagueId' not in player_form['properties']
+
+
 def test_later_match_validation_failure_prevents_all_writes(tmp_path, monkeypatch):
     monkeypatch.setattr(legacy, "CHECKPOINT_DIRECTORY", tmp_path / "checkpoints")
     source = tmp_path / "input.sql"
@@ -271,7 +312,7 @@ def test_http_upload_reads_bounded_chunks_and_starts_file_worker(monkeypatch):
     try:
         # The fake upload completes immediately; drive the coroutine directly
         # without Windows' event-loop socket setup in the restricted sandbox.
-        coroutine = api.import_legacy_sql(Dump())
+        coroutine = api.import_legacy_sql(Dump(), league_id='ALL')
         with pytest.raises(StopIteration) as completed:
             coroutine.send(None)
         response = completed.value.value

@@ -7,7 +7,7 @@ from tempfile import NamedTemporaryFile
 from threading import Lock, Thread
 from typing import Literal
 
-from fastapi import APIRouter, Depends, File, Form, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
 from pydantic import BaseModel, Field
 
 from backend.api.api_player_requests import ManagementOperator, management_operator
@@ -22,6 +22,7 @@ JobState = Literal["queued", "preparing", "preflight", "resuming", "replacing", 
 
 @dataclass(slots=True)
 class LegacyImportJob:
+    league_id: Literal['ALL', 'EPL', 'LALIGA'] = 'ALL'
     state: JobState = "queued"
     percent: int = 0
     matches_total: int = 0
@@ -50,6 +51,7 @@ class LegacyImportJob:
 
 class LegacyImportStatusResponse(BaseModel):
     status: Literal["idle", "queued", "preparing", "preflight", "resuming", "replacing", "writing", "cleaning", "complete", "failed"]
+    leagueId: Literal['ALL', 'EPL', 'LALIGA'] | None = None
     matchesTotal: int
     matchesProcessed: int
     documentsTotal: int
@@ -63,6 +65,7 @@ class PlayerUpdateStatusResponse(BaseModel):
     status: Literal['idle', 'queued', 'running', 'complete', 'failed'] = 'idle'
     season: str | None = None
     rowsChecked: int = 0
+    rowsByLeague: dict[str, int] = Field(default_factory=dict)
     playersTotal: int = 0
     playersProcessed: int = 0
     playersCreated: int = 0
@@ -81,6 +84,7 @@ class PlayerUpdateStatusResponse(BaseModel):
 class LegacySnapshotStatusResponse(BaseModel):
     status: Literal["idle", "running", "complete", "failed"]
     season: str
+    leagueId: Literal['ALL', 'EPL', 'LALIGA'] = 'ALL'
     fromGmId: str | None = None
     toGmId: str | None = None
     limit: int | None = None
@@ -98,6 +102,7 @@ class LegacySnapshotStatusResponse(BaseModel):
 
 class LegacyVerifyStatusResponse(BaseModel):
     status: Literal["idle", "queued", "running", "complete", "failed"]
+    leagueId: Literal['ALL', 'EPL', 'LALIGA'] | None = None
     matchesTotal: int
     matchesProcessed: int
     documentsTotal: int
@@ -137,6 +142,7 @@ class LegacySnapshotBackfillJob:
     from_gm_id: str | None
     to_gm_id: str | None
     limit: int | None
+    league_id: Literal['ALL', 'EPL', 'LALIGA'] = 'ALL'
     state: Literal["running", "complete", "failed"] = "running"
     counts: dict[str, int] = field(default_factory=lambda: {
         "matched": 0, "processed": 0, "scanned": 0, "created": 0, "unchanged": 0, "failed": 0,
@@ -149,6 +155,7 @@ class LegacySnapshotBackfillJob:
 
 @dataclass(slots=True)
 class LegacyVerifyJob:
+    league_id: Literal['ALL', 'EPL', 'LALIGA'] = 'ALL'
     state: Literal["queued", "running", "complete", "failed"] = "queued"
     matches_total: int = 0
     matches_processed: int = 0
@@ -166,7 +173,7 @@ logger = logging.getLogger(__name__)
 _import_job: LegacyImportJob | None = None
 _import_job_lock = Lock()
 _player_update = PlayerUpdateStatusResponse()
-_snapshot_jobs: dict[str, LegacySnapshotBackfillJob] = {}
+_snapshot_jobs: dict[tuple[str, str], LegacySnapshotBackfillJob] = {}
 _snapshot_jobs_lock = Lock()
 _verify_job: LegacyVerifyJob | None = None
 _verify_job_lock = Lock()
@@ -198,6 +205,7 @@ def _import_response(job: LegacyImportJob | None) -> LegacyImportStatusResponse:
         job.percent = max(job.percent, percent)
         return LegacyImportStatusResponse(
             status=job.state,
+            leagueId=job.league_id,
             matchesTotal=job.matches_total,
             matchesProcessed=job.matches_processed,
             documentsTotal=job.documents_total,
@@ -215,7 +223,7 @@ def _run_import(job: LegacyImportJob, upload_path: Path) -> None:
         def progress(state: str, matches_total: int, matches_processed: int, documents_total: int, documents_written: int) -> None:
             job.update(state, matches_total, matches_processed, documents_total, documents_written)
 
-        result = BuildLegacyImport().import_file(upload_path, on_progress=progress)
+        result = BuildLegacyImport().import_file(upload_path, league_id=job.league_id, on_progress=progress)
         with job.lock:
             job.state = "complete"
             job.matches_total = result.matches_replaced
@@ -245,6 +253,7 @@ def _snapshot_response(job: LegacySnapshotBackfillJob) -> LegacySnapshotStatusRe
         return LegacySnapshotStatusResponse(
             status=job.state,
             season=job.season,
+            leagueId=job.league_id,
             fromGmId=job.from_gm_id,
             toGmId=job.to_gm_id,
             limit=job.limit,
@@ -285,6 +294,7 @@ def _verify_response(job: LegacyVerifyJob | None) -> LegacyVerifyStatusResponse:
         }
         return LegacyVerifyStatusResponse(
             status=job.state,
+            leagueId=job.league_id,
             matchesTotal=job.matches_total,
             matchesProcessed=job.matches_processed,
             documentsTotal=job.documents_total,
@@ -344,6 +354,7 @@ def _run_snapshot_backfill(job: LegacySnapshotBackfillJob) -> None:
         data = JpdDidData()
         counts = data.backfill_legacy_input_squads(
             season_id=job.season,
+            league_id=None if job.league_id == 'ALL' else job.league_id,
             from_gm_id=job.from_gm_id,
             to_gm_id=job.to_gm_id,
             limit=job.limit,
@@ -351,6 +362,7 @@ def _run_snapshot_backfill(job: LegacySnapshotBackfillJob) -> None:
         )
         summary = data.get_legacy_input_snapshot_status(
             season_id=job.season,
+            league_id=None if job.league_id == 'ALL' else job.league_id,
             from_gm_id=job.from_gm_id,
             to_gm_id=job.to_gm_id,
         )
@@ -383,7 +395,7 @@ def _run_verify(job: LegacyVerifyJob, upload_path: Path) -> None:
                 job.documents_total = values["documentsTotal"]
                 job.documents_compared = values["documentsCompared"]
 
-        result = LegacyFirestoreImportAudit().verify(sql, on_progress=progress)
+        result = LegacyFirestoreImportAudit().verify(sql, league_id=job.league_id, on_progress=progress)
         with job.lock:
             job.state = "complete"
             job.summary = dict(result["summary"])
@@ -449,16 +461,22 @@ def read_legacy_metadata_repair_status() -> LegacyMetadataRepairStatusResponse:
 
 
 @router.get("/legacy-import/snapshot-status/{season}", response_model=LegacySnapshotStatusResponse, summary="Read imported lineup snapshot status")
-def read_legacy_snapshot_status(season: str) -> LegacySnapshotStatusResponse:
+def read_legacy_snapshot_status(
+    season: str,
+    league_id: Literal['ALL', 'EPL', 'LALIGA'] = Query(default='ALL', alias='leagueId'),
+) -> LegacySnapshotStatusResponse:
     with _snapshot_jobs_lock:
-        job = _snapshot_jobs.get(season)
+        job = _snapshot_jobs.get((season, league_id))
     if job is not None:
         return _snapshot_response(job)
 
-    counts = JpdDidData().get_legacy_input_snapshot_status(season_id=season)
+    counts = JpdDidData().get_legacy_input_snapshot_status(
+        season_id=season, league_id=None if league_id == 'ALL' else league_id,
+    )
     return LegacySnapshotStatusResponse(
         status="idle",
         season=season,
+        leagueId=league_id,
         matched=counts["matched"],
         processed=0,
         percent=0,
@@ -480,6 +498,7 @@ def read_player_update_status() -> PlayerUpdateStatusResponse:
 @router.post("/legacy-import", response_model=LegacyImportStatusResponse, status_code=202, summary="Start SQL dump import")
 async def import_legacy_sql(
     dump: UploadFile = File(...),
+    league_id: Literal['ALL', 'EPL', 'LALIGA'] = Form(default='ALL', alias='leagueId', description='이관할 리그. ALL은 전체 리그입니다.'),
 ) -> LegacyImportStatusResponse:
     if not dump.filename or not dump.filename.lower().endswith((".sql", ".txt")):
         raise BackendError("Upload a .sql dump file", status_code=422, code="legacy_file_invalid")
@@ -502,7 +521,7 @@ async def import_legacy_sql(
                 if _import_job.state in {"queued", "preparing", "preflight", "resuming", "replacing", "writing", "cleaning"}:
                     upload_path.unlink(missing_ok=True)
                     raise BackendError("SQL legacy import is already running", status_code=409, code="legacy_import_running")
-        job = LegacyImportJob()
+        job = LegacyImportJob(league_id=league_id)
         _import_job = job
     Thread(target=_run_import, args=(job, upload_path), daemon=True).start()
     return _import_response(job)
@@ -535,6 +554,7 @@ def _run_player_update(season: str, actor: str) -> None:
 @router.post("/legacy-import/verify", response_model=LegacyVerifyStatusResponse, status_code=202, summary="Start SQL import verification")
 async def verify_legacy_sql(
     dump: UploadFile = File(...),
+    league_id: Literal['ALL', 'EPL', 'LALIGA'] = Form(default='ALL', alias='leagueId', description='검증할 리그. ALL은 전체 리그입니다.'),
 ) -> LegacyVerifyStatusResponse:
     if not dump.filename or not dump.filename.lower().endswith((".sql", ".txt")):
         raise BackendError("Upload a .sql dump file", status_code=422, code="legacy_file_invalid")
@@ -548,7 +568,7 @@ async def verify_legacy_sql(
                 if _verify_job.state in {"queued", "running"}:
                     upload_path.unlink(missing_ok=True)
                     raise BackendError("SQL import verification is already running", status_code=409, code="legacy_verify_running")
-        job = LegacyVerifyJob()
+        job = LegacyVerifyJob(league_id=league_id)
         _verify_job = job
     Thread(target=_run_verify, args=(job, upload_path), daemon=True, name="legacy-import-verify").start()
     return _verify_response(job)
@@ -565,31 +585,32 @@ def repair_legacy_metadata() -> LegacyMetadataRepairStatusResponse:
 @router.post("/legacy-import/snapshot-backfill", response_model=LegacySnapshotStatusResponse, status_code=202, summary="Backfill fixture roster, schedule summary, and imported lineup snapshots")
 def backfill_legacy_snapshots(
     season: str = Form(..., min_length=1, max_length=32),
+    league_id: Literal['ALL', 'EPL', 'LALIGA'] = Form(default='ALL', alias='leagueId', description='명단을 재생성할 리그. ALL은 전체 리그입니다.'),
     from_gm_id: str | None = Form(default=None, max_length=128),
     to_gm_id: str | None = Form(default=None, max_length=128),
     limit: int | None = Form(default=None, ge=1, le=10_000),
 ) -> LegacySnapshotStatusResponse:
     with _snapshot_jobs_lock:
-        current = _snapshot_jobs.get(season)
-        if current is not None and current.state == "running":
+        if any(job.season == season and job.state == "running" for job in _snapshot_jobs.values()):
             raise BackendError("Snapshot backfill is already running for this season", status_code=409, code="snapshot_backfill_running")
         job = LegacySnapshotBackfillJob(
             season=season,
+            league_id=league_id,
             from_gm_id=from_gm_id or None,
             to_gm_id=to_gm_id or None,
             limit=limit,
         )
-        _snapshot_jobs[season] = job
+        _snapshot_jobs[(season, league_id)] = job
     Thread(target=_run_snapshot_backfill, args=(job,), daemon=True, name=f"snapshot-backfill-{season}").start()
     return _snapshot_response(job)
 
 
-@router.post('/legacy-import/player-update', response_model=PlayerUpdateStatusResponse, status_code=202, summary='Sync EPL players and contracts from aifootballx')
+@router.post('/legacy-import/player-update', response_model=PlayerUpdateStatusResponse, status_code=202, summary='Sync EPL and LaLiga players and contracts from aifootballx')
 async def start_player_update(
     user: ManagementOperator,
-    season: str | None = Form(default=None, description="EPL 시즌. 예: 2026-2027. 비우면 현재 시즌을 사용합니다."),
+    season: str | None = Form(default=None, description="시즌. 예: 2026-2027. 비우면 현재 시즌을 사용합니다."),
 ) -> PlayerUpdateStatusResponse:
-    """Read aifootballx Player for the requested EPL season and apply changes to didNEW in the background."""
+    """Read both supported leagues from aifootballx Player for the season, then update didNEW."""
     season = player_update_season(season)
     global _player_update
     with _import_job_lock:
