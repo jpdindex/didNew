@@ -38,7 +38,7 @@ TEST_GOAL_PREFIX = "testgoal-"
 TEST_CLOCK = r"^(?:[0-9]{1,3}\+)?[0-9]{1,3}:[0-5][0-9]$"
 POINTS = {"high": 3, "medium": 2, "low": 1}
 METRICS = ("distance", "speed")
-RATING_VERSION = "goalx-100-v3"
+RATING_VERSION = "goalx-100-v4"
 HEADING_JUMP_M = .5
 ANALYST_POINTS = {"high": 3, "medium": 2, "low": 1}  # Independent of legacy approval settings.
 CATEGORY_WEIGHTS = {"artistry": 20, "defense": 30, "trajectory": 20}
@@ -49,6 +49,22 @@ METRIC_FACTORS = (.6, .7, .8, .9, 1.0)
 METRIC_WEIGHTS = {"distance": 15, "speed": 15}
 
 
+def distance_stage(value):
+    """Continuous distance stage; each physical band stays below the next stage."""
+    if value is None or not isfinite(value) or value < 0:
+        return None
+    index = sum(value >= start for start in DISTANCE_STARTS) - 1
+    if index == len(DISTANCE_STARTS) - 1:
+        return float(len(DISTANCE_STARTS))
+    start, end = DISTANCE_STARTS[index:index + 2]
+    return index + 1 + (value - start) / (end - start)
+
+
+def distance_points(value):
+    stage = distance_stage(value)
+    return None if stage is None else METRIC_WEIGHTS["distance"] * (METRIC_FACTORS[0] + (stage - 1) * .1)
+
+
 def rating_rules():
     """Code is authoritative. Firestore stores a management-only copy."""
     import inspect
@@ -56,6 +72,7 @@ def rating_rules():
              "gradeFactors": GRADE_FACTORS, "analystPoints": ANALYST_POINTS,
              "distanceStarts": list(DISTANCE_STARTS), "speedStarts": list(SPEED_STARTS),
              "metricFactors": list(METRIC_FACTORS), "metricWeights": METRIC_WEIGHTS,
+             "distanceScoring": "linear_within_distance_starts",
              "metricSource": "raw_coordinates_and_analyst_goal_line_time",
              "speedFormula": "distance / timeToGoal * 3.6", "aggregation": "median",
              "headingJumpM": HEADING_JUMP_M, "headingStartFormula": "playerHeightCm / 100 + headingJumpM",
@@ -100,7 +117,7 @@ def goal_rating(analysis):
             return None
         index = sum(value >= start for start in starts) - 1
         return METRIC_WEIGHTS[key] * METRIC_FACTORS[index]
-    components = {**categories, "distance": metric_score(distance, DISTANCE_STARTS, "distance"),
+    components = {**categories, "distance": distance_points(distance),
                   "speed": metric_score(speed, SPEED_STARTS, "speed")}
     complete = bool(evaluations) and all(v is not None for v in components.values())
     rules = rating_rules()
@@ -108,7 +125,7 @@ def goal_rating(analysis):
             "analystScore": round(sum(raw_categories.values()), 6) if evaluations else None,
             "analystCategoryScores": raw_categories, "categoryScores": categories,
             "categoryStages": {**{key: max(1, min(3, int(value + .5))) for key, value in raw_categories.items()},
-                               "distance": sum(distance >= v for v in DISTANCE_STARTS) if distance is not None else None,
+                               "distance": distance_stage(distance),
                                "speed": sum(speed >= v for v in SPEED_STARTS) if speed is not None else None},
             "categoryMaxScores": {**CATEGORY_WEIGHTS, **METRIC_WEIGHTS},
             "categoryStageCounts": {**{key: len(GRADE_FACTORS) for key in CATEGORY_WEIGHTS}, "distance": len(DISTANCE_STARTS), "speed": len(SPEED_STARTS)},

@@ -20,6 +20,26 @@ from backend.system.system_goalx import (
 )
 
 
+@pytest.mark.parametrize("distance,lower,upper", [
+    (0, 1, 2), (11.999, 1, 2), (12, 2, 3), (19.999, 2, 3),
+    (20, 3, 4), (25.999, 3, 4), (26, 4, 5), (28.999, 4, 5),
+])
+def test_distance_stage_stays_inside_its_band(distance, lower, upper):
+    from backend.system.system_goalx import distance_stage, distance_points
+    stage = distance_stage(distance)
+    assert lower <= stage < upper
+    assert 9 <= distance_points(distance) < 15
+
+
+def test_distance_stage_reaches_maximum_and_invalid_input_is_rejected():
+    from backend.system.system_goalx import distance_stage, distance_points
+    assert distance_stage(29) == distance_stage(50) == 5
+    assert distance_points(29) == distance_points(50) == 15
+    assert distance_stage(-1) is None
+    assert distance_points(float("nan")) is None
+    assert distance_points(19.5) > distance_points(19)
+
+
 def shot_input(**changes):
     return {"posX": 80, "posY": 50, "shootPosX": 273.5, "shootPosY": 300,
             "goalX": 105, "timeToGoal": .5, **changes}
@@ -214,7 +234,8 @@ def test_save_persists_per_analyst_estimation_and_preserves_three_grade_categori
     service._persist_rating.assert_called_once_with("goal-ref", "analyst")
     state = service._analysis_state({"evaluations": {"analyst": row}}, "analyst", POINTS, {})
     assert state["myEstimatedShot"] == row["estimatedShot"]
-    assert state["score"] == 94
+    from backend.system.system_goalx import distance_points
+    assert state["score"] == pytest.approx(67 + distance_points(row["estimatedShot"]["distance"]) + 15)
     assert row["curveDirection"] == "left"
     assert state["myCurveDirection"] == "left"
     assert row["shotFoot"] == state["myShotFoot"] == row["estimatedShot"]["input"]["shotFoot"] == foot
