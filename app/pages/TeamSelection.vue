@@ -1469,6 +1469,7 @@ onMounted(async () => {
     activeSlot.value = firstEmptyLineupSlot()
   }
   void loadStadiumGrass()
+  void loadTeamCrests()
   lobbyClockTimer = setInterval(() => {
     if ((game.value.halfStatus === 'H1' || game.value.halfStatus === 'H2') && game.value.clockStartedAt) {
       game.value.seconds = Math.max(game.value.seconds, Math.floor((Date.now() - game.value.clockStartedAt) / 1000))
@@ -1780,6 +1781,33 @@ const grassError = ref('')
 // 이 경기에서 따로 바꾼 잔디(matches.grassSurface)가 있으면 그걸, 없으면 구장 기본값을 쓴다.
 const grassOverridden = ref(false)
 const grassSaving = ref(false)
+// 대기방 엠블럼: matches의 홈/원정 팀 ID로 teams.crestUrl을 읽는다. 읽는 동안(undefined)은 빈칸,
+// 없거나 못 불러오면(null) 팀 이름 첫 글자.
+const teamCrests = reactive<{ home: string | null | undefined; away: string | null | undefined }>({ home: undefined, away: undefined })
+async function loadTeamCrests() {
+  const gmId = lobbyMatchId
+  if (!gmId) {
+    teamCrests.home = null
+    teamCrests.away = null
+    return
+  }
+  try {
+    const { $db } = useNuxtApp()
+    const match = (await getDoc(doc($db, 'matches', gmId))).data()
+    const crestOf = async (teamId: unknown) => typeof teamId === 'string' && teamId
+      ? ((await getDoc(doc($db, 'teams', teamId))).data()?.crestUrl as string | undefined) || null
+      : null
+    const [home, away] = await Promise.all([crestOf(match?.homeTeamId), crestOf(match?.awayTeamId)])
+    if (!isCurrentLobby()) return
+    teamCrests.home = home
+    teamCrests.away = away
+  } catch {
+    // 엠블럼은 표시용이라 실패해도 글자 표시로 둔다
+    if (!isCurrentLobby()) return
+    teamCrests.home ??= null
+    teamCrests.away ??= null
+  }
+}
 async function loadStadiumGrass() {
   const gmId = lobbyMatchId
   if (!gmId) return
@@ -2154,7 +2182,9 @@ function undoSub(index: number) {
           <div class="teams">
             <button class="club" :class="{ active: game.team === 'home' }"
               :disabled="!canSwitchInputTeam || lifecycleBusy" @click="pickTeam('home')">
-              <div class="crest homeCrest">V</div><span>{{ match.home }}</span>
+              <img v-if="teamCrests.home" class="crestImg" :src="teamCrests.home" alt="" @error="teamCrests.home = null">
+              <div v-else-if="teamCrests.home === undefined" class="crestImg crestSkeleton" aria-hidden="true" />
+              <div v-else class="crest">{{ match.home.slice(0, 1) }}</div><span>{{ match.home }}</span>
             </button>
             <!-- 가운데 VS 자리에 스코어와 경기 상태(전반 종료 등)를 둔다 -->
             <div class="versus">
@@ -2163,7 +2193,9 @@ function undoSub(index: number) {
             </div>
             <button class="club" :class="{ active: game.team === 'away' }"
               :disabled="!canSwitchInputTeam || lifecycleBusy" @click="pickTeam('away')">
-              <div class="crest awayCrest">RM</div><span>{{ match.away }}</span>
+              <img v-if="teamCrests.away" class="crestImg" :src="teamCrests.away" alt="" @error="teamCrests.away = null">
+              <div v-else-if="teamCrests.away === undefined" class="crestImg crestSkeleton" aria-hidden="true" />
+              <div v-else class="crest">{{ match.away.slice(0, 1) }}</div><span>{{ match.away }}</span>
             </button>
           </div>
           <div class="kpiHalfToggle">
@@ -2807,15 +2839,32 @@ button {
   border: 2px solid #e7d365
 }
 
-.homeCrest {
-  background: linear-gradient(135deg, #fff 0 38%, #e43f3f 38% 53%, #fff 53%);
-  color: #273246
+.crest {
+  background: rgba(255, 255, 255, .08);
+  border-color: rgba(255, 255, 255, .25);
+  font-size: 13px
 }
 
-.awayCrest {
-  background: #fff;
-  color: #2649a2;
-  border-color: #e0bc42
+.crestImg {
+  width: 30px;
+  height: 34px;
+  object-fit: contain
+}
+
+/* 엠블럼을 읽는 동안 방패 모양 자리에 빛이 지나가는 스켈레톤 */
+.crestSkeleton {
+  border-radius: 45% 45% 55% 55%;
+  background: linear-gradient(100deg, rgba(255, 255, 255, .06) 30%, rgba(255, 255, 255, .16) 50%, rgba(255, 255, 255, .06) 70%) 0 0 / 300% 100%;
+  animation: crestShimmer 1.2s linear infinite
+}
+
+@keyframes crestShimmer {
+  from { background-position: 100% 0 }
+  to { background-position: 0 0 }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .crestSkeleton { animation: none }
 }
 
 .versus {

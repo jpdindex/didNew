@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { signOut } from 'firebase/auth'
+import { doc, getDoc } from 'firebase/firestore'
 
-const { $auth } = useNuxtApp()
+const { $auth, $db } = useNuxtApp()
 
 async function logout() {
   await signOut($auth)
@@ -21,8 +22,8 @@ type MatchItem = {
   league: string
   round: string
   stadium: string
-  home: { name: string; short?: string }
-  away: { name: string; short?: string }
+  home: { teamId?: string; name: string; short?: string }
+  away: { teamId?: string; name: string; short?: string }
   score: { home: number; away: number }
   inputStatus: { H: TeamInputStatus; A: TeamInputStatus }
   collaboration: { H: CollaborationSummary; A: CollaborationSummary }
@@ -48,6 +49,29 @@ const selectedMatchId = ref<string>('')
 const selectedTeam = ref<'home' | 'away' | null>(null)
 const roleDialogOpen = ref(false)
 const matches = ref<MatchItem[]>([])
+
+// 팀 엠블럼: 목록을 먼저 띄운 뒤 teams.crestUrl을 따로 읽어 채운다(목록 응답을 기다리게 하지 않음).
+// 키가 없으면 읽는 중(스켈레톤), null이면 엠블럼 없음(자리 숨김). 날짜를 옮겨도 화면에 있는 동안 재사용한다.
+const crestByTeam = ref<Record<string, string | null>>({})
+const crestRequested = new Set<string>()
+function loadCrests(items: MatchItem[]) {
+  const ids = [...new Set(items.flatMap(item => [item.home.teamId, item.away.teamId]))]
+    .filter((id): id is string => !!id && !crestRequested.has(id))
+  for (const id of ids) {
+    crestRequested.add(id)
+    getDoc(doc($db, 'teams', id))
+      .then(snap => { crestByTeam.value = { ...crestByTeam.value, [id]: (snap.data()?.crestUrl as string | undefined) || null } })
+      .catch(() => { crestByTeam.value = { ...crestByTeam.value, [id]: null } })
+  }
+}
+function crestState(team: MatchItem['home']): 'loading' | 'none' | string {
+  if (!team.teamId) return 'none'
+  if (!(team.teamId in crestByTeam.value)) return 'loading'
+  return crestByTeam.value[team.teamId] ?? 'none'
+}
+function hideCrest(teamId?: string) {
+  if (teamId) crestByTeam.value = { ...crestByTeam.value, [teamId]: null }
+}
 type CalendarFixture = { date: string; leagueId: string; done?: boolean }
 const calendarFixtures = ref<CalendarFixture[]>([])
 const calendarCache = useState<Record<string, CalendarFixture[]>>('schedule-calendar-dates', () => ({}))
@@ -311,7 +335,7 @@ async function loadMatches() {
   try {
     const payload = await request<{ matches: Array<{
       gmId: string; date: string; kickoffTime: string | null; leagueId: string; round: number | null
-      stadiumName: string; home: { name: string }; away: { name: string }
+      stadiumName: string; home: { teamId?: string; name: string }; away: { teamId?: string; name: string }
       score: { home: number; away: number }
       inputStatus: { H: TeamInputStatus; A: TeamInputStatus }
       collaboration?: MatchItem['collaboration']
@@ -330,6 +354,7 @@ async function loadMatches() {
       inputStatus: item.inputStatus,
       collaboration: item.collaboration ?? { H: {}, A: {} },
     }))
+    loadCrests(matches.value)
   } catch (error) {
     if (!current()) return
     matches.value = []
@@ -719,6 +744,8 @@ function onCancel() {
                   @click.stop="selectTeam(m.id, side)"
                 >
                   <div class="teamHead">
+                    <span v-if="crestState(m[side]) === 'loading'" class="teamCrest crestSkeleton" aria-hidden="true" />
+                    <img v-else-if="crestState(m[side]) !== 'none'" class="teamCrest" :src="crestState(m[side])" alt="" @error="hideCrest(m[side].teamId)">
                     <div class="team">{{ m[side].name }}</div>
                     <div class="teamStatus" :class="`teamStatus-${teamStatusTone(m.inputStatus[side === 'home' ? 'H' : 'A'])}`">
                       {{ teamAnalysisLabel(m.inputStatus[side === 'home' ? 'H' : 'A']) }}
@@ -1030,7 +1057,7 @@ function onCancel() {
 .time { display: grid; gap: 7px; align-content: center; min-width: 0; }
 .timeRow { display: flex; align-items: center; gap: 8px; }
 .kickoff { color: rgba(255,255,255,.72); font-size: 15px; font-weight: 800; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.roundBadge { color: rgba(255,255,255,.62); font-size: 17px; font-weight: 750; }
+.roundBadge { color: #fff; font-size: 17px; font-weight: 750; }
 .competition { color: #76d7e8; font-size: 18px; font-weight: 800; }
 .competition.league-epl { color: #76d7e8; }
 .competition.league-laliga { color: #ff9a62; }
@@ -1080,6 +1107,15 @@ function onCancel() {
 
 .teamHead { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; max-width: 100%; }
 .teamHome .teamHead { flex-direction: row-reverse; }
+.teamCrest { width: 26px; height: 30px; flex: none; object-fit: contain; }
+/* 엠블럼을 읽는 동안 방패 모양 자리에 빛이 지나가는 스켈레톤 */
+.crestSkeleton {
+  border-radius: 45% 45% 55% 55%;
+  background: linear-gradient(100deg, rgba(255,255,255,.06) 30%, rgba(255,255,255,.16) 50%, rgba(255,255,255,.06) 70%) 0 0 / 300% 100%;
+  animation: crestShimmer 1.2s linear infinite;
+}
+@keyframes crestShimmer { from { background-position: 100% 0; } to { background-position: 0 0; } }
+@media (prefers-reduced-motion: reduce) { .crestSkeleton { animation: none; } }
 .team {
   min-width: 0;
   color: #fff;
