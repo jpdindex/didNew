@@ -2907,6 +2907,35 @@ class JpdDidData:
         for session in sessions:
             match_sides.setdefault(session["gmId"], set()).add(session["side"])
         complete_matches = sum(1 for sides in match_sides.values() if len(sides) >= 2)
+
+        # 라운드 진행률의 분모: 같은 리그·시즌·기간 필터를 거친, 일정에 잡힌 경기 수.
+        # 리그 전체면 EPL·라리가 14R이 모두 들어가 20경기가 된다.
+        scheduled_matches: int | None = None
+        if round_from or round_to:
+            query = self.db.collection("matches").select(["date", "leagueId", "seasonId", "round"])
+            if round_from and round_from == round_to:
+                query = query.where(filter=FieldFilter("round", "==", round_from))
+            else:
+                if round_from:
+                    query = query.where(filter=FieldFilter("round", ">=", round_from))
+                if round_to:
+                    query = query.where(filter=FieldFilter("round", "<=", round_to))
+            scheduled_seasons: list[str] = []
+            for snapshot in query.stream(retry=None, timeout=20):
+                values = snapshot.to_dict() or {}
+                if league and str(values.get("leagueId") or "") != league:
+                    continue
+                season_id = re.sub(r"\D", "", str(values.get("seasonId") or ""))
+                if season and season_id != season:
+                    continue
+                match_date = normalized_date(values.get("date"))
+                if (from_key and (not match_date or match_date < from_key)) or (to_key and (not match_date or match_date > to_key)):
+                    continue
+                scheduled_seasons.append(season_id)
+            # 시즌 전체면 과거 시즌 일정(EPL 2021~)까지 섞이므로 가장 최근 시즌만 센다.
+            latest_season = max(scheduled_seasons, default="")
+            scheduled_matches = scheduled_seasons.count(latest_season) if not season else len(scheduled_seasons)
+
         return {
             "summary": {
                 "analystCount": len(rows),
@@ -2914,6 +2943,7 @@ class JpdDidData:
                 "partialMatchCount": len(match_sides) - complete_matches,
                 "teamInputCount": len(sessions),
                 "dapTotal": sum(session["dap"] for session in sessions),
+                "scheduledMatchCount": scheduled_matches,
             },
             "analysts": rows,
             "rounds": sorted(available_rounds, reverse=True),

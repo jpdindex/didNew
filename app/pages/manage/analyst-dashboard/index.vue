@@ -36,7 +36,7 @@ type Analyst = {
   recentInputs: AnalystInput[]
 }
 type Dashboard = {
-  summary: { analystCount: number; matchCount: number; partialMatchCount?: number; teamInputCount: number; dapTotal: number }
+  summary: { analystCount: number; matchCount: number; partialMatchCount?: number; teamInputCount: number; dapTotal: number; scheduledMatchCount?: number | null }
   analysts: Analyst[]
   rounds?: number[]
   leagues?: { id: string; name: string; count: number }[]
@@ -241,9 +241,6 @@ const showAllTeams = ref(false)
 watch(selectedUid, () => { showAllTeams.value = false })
 
 
-const ROUND_MATCHES = 10
-const ROUND_TEAMS = 20
-
 type Kpi = { label: string; value: number; unit: string; note: string; total?: number; progress?: number }
 const kpis = computed<Kpi[]>(() => {
   const summary = data.value?.summary
@@ -255,16 +252,18 @@ const kpis = computed<Kpi[]>(() => {
   const advanced = rows.filter(row => row.level === 'advanced').length
   const recent = rows.filter(row => (daysSince(row.latestAt) ?? Infinity) < 7).length
   const partial = summary?.partialMatchCount ?? 0
-  // 한 라운드 = 10경기 · 20개 팀. 라운드 선택 시 진행률로 보여준다.
-  const inRound = appliedRound.value !== null
+  // 라운드 선택 시 분모 = 현재 리그·시즌 필터 기준 일정에 잡힌 경기 수 (경기당 2팀).
+  const roundMatches = summary?.scheduledMatchCount ?? 0
+  const roundTeams = roundMatches * 2
+  const inRound = appliedRound.value !== null && roundMatches > 0
   const percent = (value: number, total: number) => Math.min(100, Math.round((value / total) * 100))
   return [
     { label: '활동 분석관', value: analystCount, unit: '명', note: `ADV ${advanced} · BASIC ${rows.length - advanced} · 7일 내 활동 ${recent}명` },
     inRound
-      ? { label: '분석 경기', value: matchCount, total: ROUND_MATCHES, unit: '경기', progress: percent(matchCount, ROUND_MATCHES), note: `${appliedRound.value}R 진행률 ${percent(matchCount, ROUND_MATCHES)}% · 남은 경기 ${Math.max(0, ROUND_MATCHES - matchCount)}개` }
+      ? { label: '분석 경기', value: matchCount, total: roundMatches, unit: '경기', progress: percent(matchCount, roundMatches), note: `${appliedRound.value}R 진행률 ${percent(matchCount, roundMatches)}% · 남은 경기 ${Math.max(0, roundMatches - matchCount)}개` }
       : { label: '분석 경기', value: matchCount, unit: '경기', note: partial ? `양 팀 입력 완료 · 한 팀만 입력 ${partial}경기` : '양 팀 입력 완료 기준' },
     inRound
-      ? { label: '팀 입력', value: teamInputCount, total: ROUND_TEAMS, unit: '팀', progress: percent(teamInputCount, ROUND_TEAMS), note: `${appliedRound.value}R 진행률 ${percent(teamInputCount, ROUND_TEAMS)}% · 남은 팀 ${Math.max(0, ROUND_TEAMS - teamInputCount)}개` }
+      ? { label: '팀 입력', value: teamInputCount, total: roundTeams, unit: '팀', progress: percent(teamInputCount, roundTeams), note: `${appliedRound.value}R 진행률 ${percent(teamInputCount, roundTeams)}% · 남은 팀 ${Math.max(0, roundTeams - teamInputCount)}개` }
       : { label: '팀 입력', value: teamInputCount, unit: '건', note: `1인당 평균 ${average(teamInputCount, analystCount)}건` },
     { label: '총 DAP', value: dapTotal, unit: '', note: `팀 입력당 평균 ${average(dapTotal, teamInputCount, 0)}` },
   ]
