@@ -426,7 +426,7 @@ onMounted(load)
       <header class="topBar">
         <NuxtLink class="backBtn" to="/manage">← 데이터 관리</NuxtLink>
         <div class="titleBlock">
-          <h1>분석관 운영 현황</h1>
+          <h1>분석관 데이터 입력현황</h1>
         </div>
         <div class="headerActions">
           <span v-if="generatedLabel" class="stamp">{{ generatedLabel }} 기준</span>

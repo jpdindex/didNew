@@ -4,7 +4,7 @@ from collections import defaultdict
 from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from hashlib import sha256
 from hmac import compare_digest
@@ -2686,13 +2686,25 @@ class JpdDidData:
         def timestamp_value(value: Any) -> str | None:
             return value.isoformat() if hasattr(value, "isoformat") else None
 
+        kst = timezone(timedelta(hours=9))
+
+        def input_date(document: dict[str, Any]) -> str:
+            # RAW is rewritten on approval, so createdAt is when the side's
+            # input was finalized; updatedAt covers older RAW without it.
+            for key in ("createdAt", "updatedAt"):
+                value = document.get(key)
+                if isinstance(value, datetime):
+                    moment = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+                    return moment.astimezone(kst).strftime("%Y%m%d")
+            return ""
+
         from_key = normalized_date(date_from)
         to_key = normalized_date(date_to)
         # Only DID-input recordings carry a recorders map; legacy SQL imports
         # have recorderIds only and were never part of this dashboard. A
         # collection-group read without filters needs no extra index.
         recordings = []
-        query = self.db.collection_group("recordings").select(["status", "recorders", "updatedAt", "kpi.DAP"])
+        query = self.db.collection_group("recordings").select(["status", "recorders", "createdAt", "updatedAt", "kpi.DAP"])
         for snapshot in query.stream(retry=None, timeout=45):
             match_ref = snapshot.reference.parent.parent
             document = snapshot.to_dict() or {}
@@ -2734,7 +2746,9 @@ class JpdDidData:
             if lifecycle and status != lifecycle:
                 continue
             match_date = normalized_date(match.get("date"))
-            if (from_key and (not match_date or match_date < from_key)) or (to_key and (not match_date or match_date > to_key)):
+            # The period filter is by input (approval) date, not fixture date.
+            entered_date = input_date(document)
+            if (from_key and (not entered_date or entered_date < from_key)) or (to_key and (not entered_date or entered_date > to_key)):
                 continue
 
             league_id = str(match.get("leagueId") or "")
@@ -3043,7 +3057,7 @@ class JpdDidData:
         snapshot also supplies session recovery and its transaction-consistent
         setup; no process cache can hide a newer collaboration revision.
         """
-        fields = ("TAP", "DAP", "DTP", "Shoot", "Goal", "SSR", "BAP", "ASR")
+        fields = ("TAP", "DAP", "DTP", "Shoot", "Goal", "OG", "SSR", "BAP", "ASR")
         drafts = drafts or {}
 
         def display(values: dict[str, Any]) -> dict[str, int | float]:
@@ -3123,7 +3137,7 @@ class JpdDidData:
 
     @staticmethod
     def _empty_input_dashboard_kpis() -> dict[Side, dict[str, dict[str, int | float]]]:
-        fields = ("TAP", "DAP", "DTP", "Shoot", "Goal", "SSR", "BAP", "ASR")
+        fields = ("TAP", "DAP", "DTP", "Shoot", "Goal", "OG", "SSR", "BAP", "ASR")
         empty = {field: 0 for field in fields}
         return {
             side: {"all": dict(empty), "H1": dict(empty), "H2": dict(empty)}

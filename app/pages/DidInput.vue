@@ -1002,6 +1002,8 @@ function markEdited(rec: { id: string; edited?: boolean }) {
 function openRangeEdit() { if (rangeIndices.value) { rangeDelta.value = 0; rangeEditingOpen.value = true } }
 function stepRangeDelta(delta: number) { rangeDelta.value += delta }
 function cancelRangeEdit() { rangeEditingOpen.value = false }
+// 취소는 수정 바만 닫고 고른 구간과 구간 모드는 유지한다. 닫기는 델타를 적용하지 않고 구간 수정 모드 자체를 끝낸다.
+function closeRangeMode() { if (rangeMode.value) toggleRangeMode() }
 function applyRangeEdit() {
   const ids = rangeSelectedIds.value
   if (ids.size && rangeDelta.value) {
@@ -2470,6 +2472,8 @@ function closeOverlayPanelsOnOutsideTouch(e: Event): boolean {
 
 function clickPitch(e: MouseEvent) {
   closeOverlayPanelsOnOutsideTouch(e)
+  // 구간 수정 중에 경기장을 찍으면 새 입력으로 보고 구간 수정 모드를 닫는다(델타는 적용하지 않음).
+  closeRangeMode()
 
   const el = e.currentTarget as HTMLElement
   const rect = el.getBoundingClientRect()
@@ -3115,10 +3119,15 @@ async function finishHalf() {
           <div v-if="rangeMode" class="rangeHint">{{ rangeEditingOpen ? '델타를 조절하거나 선택 구간을 삭제하세요' : (!rangeStartId ? '구간 시작 레코드를 탭하세요' : (!rangeEndId ? '구간 끝 레코드를 탭하세요' : '길게 눌러 이 구간을 수정하세요')) }}</div>
           <div v-if="rangeEditingOpen" class="rangeEditBar" @mousedown.stop @touchstart.stop>
             <span class="rangeEditLabel">{{ rangeDelta > 0 ? '+' : '' }}{{ rangeDelta }}초</span>
-            <button @click="stepRangeDelta(-10)">−10</button><button @click="stepRangeDelta(-1)">−1</button>
-            <button @click="stepRangeDelta(1)">+1</button><button @click="stepRangeDelta(10)">+10</button>
-            <button class="rangeApply" @click="applyRangeEdit">적용</button><button class="rangeDelete"
-              @click="deleteRangeRecords">삭제</button><button class="rangeCancel" @click="cancelRangeEdit">취소</button>
+            <span class="rangeEditGroup">
+              <button @click="stepRangeDelta(-10)">−10</button><button @click="stepRangeDelta(-1)">−1</button>
+              <button @click="stepRangeDelta(1)">+1</button><button @click="stepRangeDelta(10)">+10</button>
+            </span>
+            <span class="rangeEditGroup">
+              <button class="rangeApply" @click="applyRangeEdit">적용</button><button class="rangeDelete"
+                @click="deleteRangeRecords">삭제</button><button class="rangeCancel" @click="cancelRangeEdit">취소</button><button
+                class="rangeClose" @click="closeRangeMode">구간수정 닫기</button>
+            </span>
           </div>
           </div>
           <div v-if="!tableShown" class="tableLoading" :class="{ expanded: tableExpanded }">서버 응답 중…</div>
@@ -3224,7 +3233,7 @@ async function finishHalf() {
             <!-- 최종 RAW 수정은 같은 자리에서 바로 반영하고 final 상태로 되돌린다. -->
             <template v-if="isFinalCorrection">
               <button class="lobbyExitBtn" :disabled="finalCorrectionBusy" @click="exitFinalCorrection">퇴장하기</button>
-              <button class="finishBtn" :class="{ isBusy: finalCorrectionBusy }" :disabled="finalCorrectionBusy"
+              <button class="finishBtn finalCorrectionDone" :class="{ isBusy: finalCorrectionBusy }" :disabled="finalCorrectionBusy"
                 :aria-busy="finalCorrectionBusy" @click="completeFinalCorrection">
                 <span v-if="finalCorrectionBusy" class="btnSpinner" aria-hidden="true"></span>
                 {{ finalCorrectionBusy ? '저장 중...' : '수정 완료' }}
@@ -5386,6 +5395,17 @@ button {
   background: rgba(255, 255, 255, .035)
 }
 
+/* 최종 RAW 수정 화면: 퇴장하기(회색)와 구분되게 수정 완료는 옅은 금색 톤을 입힌다. */
+.finishBtn.finalCorrectionDone {
+  border-color: rgba(240, 180, 41, .45);
+  background: rgba(240, 180, 41, .1);
+  color: #f3c75a
+}
+
+.finishBtn.finalCorrectionDone:active:not(:disabled) {
+  background: rgba(240, 180, 41, .2)
+}
+
 .finishBtn.isBusy {
   display: inline-flex;
   align-items: center;
@@ -5592,6 +5612,12 @@ section.right.sizeUp .goalContainer.hiddenGoal { display: none; }
 .lobbyExitBtn:hover {
   background: rgba(255, 255, 255, .14);
   border-color: rgba(255, 255, 255, .3)
+}
+
+/* 수정 완료는 마우스를 올려도 금색 톤을 유지한다(위 회색 hover 가 덮지 않게). */
+.finishBtn.finalCorrectionDone:hover {
+  background: rgba(240, 180, 41, .18);
+  border-color: rgba(240, 180, 41, .6)
 }
 
 /* 전반 종료 버튼과 같은 자리(절대위치)를 그대로 쓴다 — 레이아웃이 밀리면 안 된다 */
@@ -6629,27 +6655,34 @@ section.right h1 {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
-  padding: 6px;
+  /* 초 표시 · 델타 버튼 · 적용/삭제/취소 세 묶음 사이는 넓게 띄워 잘못 누르지 않게 한다. */
+  gap: 48px;
+  padding: 10px 6px;
   background: #302b20;
+}
+
+.rangeEditGroup {
+  display: flex;
+  align-items: center;
+  gap: 18px;
 }
 
 .rangeEditBar button {
   border: 1px solid #b88712;
   background: #24272d;
   color: #f0b429;
-  border-radius: 3px;
-  padding: 3px 7px;
-  font-size: 10px;
+  border-radius: 4px;
+  padding: 8px 12px;
+  font-size: 12px;
   font-weight: 800;
 }
 
 .rangeEditLabel {
-  min-width: 42px;
+  min-width: 48px;
   text-align: center;
   color: #f0b429;
   font-weight: 800;
-  font-size: 11px;
+  font-size: 13px;
 }
 
 .rangeEditBar .rangeApply {
@@ -6666,6 +6699,11 @@ section.right h1 {
 .rangeEditBar .rangeCancel {
   color: #e38b8b;
   border-color: #8d4c4c;
+}
+
+.rangeEditBar .rangeClose {
+  color: rgba(255, 255, 255, .8);
+  border-color: rgba(255, 255, 255, .3);
 }
 
 .trow.rangeSel {

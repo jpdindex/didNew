@@ -8,6 +8,7 @@ import type { DraftRestoreResponse } from '~/composables/useMatchCollaboration'
 import { cloneState, payloadFromState } from '~/composables/useMatchDraft'
 import { formatMatchClock, formatMatchMinute } from '~/utils/matchClock'
 import type { DidRecord } from '~/utils/didLogic'
+import { isOwnGoalRecord } from '~/utils/didLogic'
 import {
   BENCH_COUNT,
   BENCH_IDS,
@@ -44,7 +45,7 @@ const kpis = ['TAP', 'DAP', 'BAP', 'Shoot', 'DTP', 'Goal', 'SSR', 'ASR']
 const isPercentKpi = (key: string) => key === 'SSR' || key === 'ASR'
 const kpiHalf = ref<'all' | 'H1' | 'H2'>('all')
 type DashboardKpi = Record<(typeof kpis)[number], number>
-const emptyDashboardKpi = (): DashboardKpi => ({ TAP: 0, DAP: 0, DTP: 0, Shoot: 0, Goal: 0, SSR: 0, BAP: 0, ASR: 0 })
+const emptyDashboardKpi = (): DashboardKpi => ({ TAP: 0, DAP: 0, DTP: 0, Shoot: 0, Goal: 0, OG: 0, SSR: 0, BAP: 0, ASR: 0 })
 const dashboardKpis = ref<{ H: Record<'all' | 'H1' | 'H2', DashboardKpi>; A: Record<'all' | 'H1' | 'H2', DashboardKpi> }>({
   H: { all: emptyDashboardKpi(), H1: emptyDashboardKpi(), H2: emptyDashboardKpi() },
   A: { all: emptyDashboardKpi(), H1: emptyDashboardKpi(), H2: emptyDashboardKpi() },
@@ -1748,7 +1749,7 @@ const kpiDetailTimes = computed(() => {
       .map(path => byId.get(path.recordIds[path.recordIds.length - 1] ?? ''))
       .filter((record): record is NonNullable<typeof record> => !!record)
       .sort((a, b) => ((a.half ?? 'H1') === (b.half ?? 'H1') ? a.seconds - b.seconds : (a.half ?? 'H1') === 'H1' ? -1 : 1))
-      .map(record => ({ half: record.half ?? 'H1', time: fmtErrTime(record.seconds, record.half ?? 'H1'), dtp: true }))
+      .map(record => ({ half: record.half ?? 'H1', time: fmtErrTime(record.seconds, record.half ?? 'H1'), dtp: true, og: false }))
   }
   // Shoot 목록에서는 DTP 루트에 속한 슈팅을 다른 색으로 구분한다(어느 슈팅이 DTP 인지 보이게).
   const dtpIds = new Set(kpiDetailPreview.value.paths.filter(path => path.type === 'DTP').flatMap(path => path.recordIds))
@@ -1756,9 +1757,16 @@ const kpiDetailTimes = computed(() => {
   return halves.flatMap(halfKey => kpiDetailRecords.value
     .filter(record => (record.half ?? 'H1') === halfKey && (kind === 'Goal'
       ? record.res === 'GOAL'
-      : record.act === 'S' || record.act === 'H' || record.act === 'R'))
+      // 자책골(OWN)은 Shoot 숫자에 세지 않으므로 슈팅 목록에서도 뺀다.
+      : (record.act === 'S' || record.act === 'H' || record.act === 'R') && !isOwnGoalRecord(record)))
     .sort((a, b) => a.seconds - b.seconds)
-    .map(record => ({ half: halfKey, time: fmtErrTime(record.seconds, halfKey), dtp: kind === 'Shoot' && dtpIds.has(record.id) })))
+    .map(record => ({
+      half: halfKey,
+      time: fmtErrTime(record.seconds, halfKey),
+      dtp: kind === 'Shoot' && dtpIds.has(record.id),
+      // Goal 목록에서는 자책골을 빨간색으로 구분한다.
+      og: kind === 'Goal' && isOwnGoalRecord(record),
+    })))
 })
 function isKpiDetailKey(key: string): key is KpiDetailKey {
   return (KPI_DETAIL_KEYS as readonly string[]).includes(key)
@@ -2203,21 +2211,26 @@ function undoSub(index: number) {
             <button :class="{ active: kpiHalf === 'H1' }" @click="kpiHalf = 'H1'">전반</button>
             <button :class="{ active: kpiHalf === 'H2' }" @click="kpiHalf = 'H2'">후반</button>
           </div>
-          <div class="kpis">
+          <div class="kpis" :class="{ kpisLoading: !dashboardKpiLoaded[kpiHalf] }">
+            <div v-if="!dashboardKpiLoaded[kpiHalf]" class="kpiLoadingOverlay" role="status" aria-live="polite">
+              <span class="kpiSpinner" />
+              <span>Data 불러오는 중…</span>
+            </div>
             <template v-for="key in kpis" :key="key">
               <div class="kpiRow" :class="{ clickable: isKpiDetailKey(key), open: kpiDetailOpen === key }"
                 @click="toggleKpiDetail(key)">
-                <span class="kpiVal kpiValH" :class="game.team === 'home' ? 'mine' : 'other'">{{ dashboardKpiLoaded[kpiHalf] ? displayedKpis.H[key] : 0 }}{{ isPercentKpi(key) ? '%' : '' }}</span><b>{{ key }}<i v-if="isKpiDetailKey(key)" class="toggleArrow" :class="{ open: kpiDetailOpen === key }">▾</i></b><span class="kpiVal kpiValA" :class="game.team === 'away' ? 'mine' : 'other'">{{ dashboardKpiLoaded[kpiHalf] ? displayedKpis.A[key] : 0 }}{{ isPercentKpi(key) ? '%' : '' }}</span>
+                <span class="kpiVal kpiValH" :class="game.team === 'home' ? 'mine' : 'other'"><template v-if="dashboardKpiLoaded[kpiHalf]">{{ displayedKpis.H[key] }}{{ isPercentKpi(key) ? '%' : '' }}<span v-if="key === 'Goal' && displayedKpis.H.OG" class="ogCount">({{ displayedKpis.H.OG }})</span></template><template v-else>–</template></span><b>{{ key }}<i v-if="isKpiDetailKey(key)" class="toggleArrow" :class="{ open: kpiDetailOpen === key }">▾</i></b><span class="kpiVal kpiValA" :class="game.team === 'away' ? 'mine' : 'other'"><template v-if="dashboardKpiLoaded[kpiHalf]">{{ displayedKpis.A[key] }}{{ isPercentKpi(key) ? '%' : '' }}<span v-if="key === 'Goal' && displayedKpis.A.OG" class="ogCount">({{ displayedKpis.A.OG }})</span></template><template v-else>–</template></span>
               </div>
               <div v-if="kpiDetailOpen === key" class="errDetail shotDetail">
                 <span v-if="kpiDetailLoading" class="errDetailEmpty">기록 시간 불러오는 중…</span>
                 <span v-else-if="kpiDetailError" class="errDetailEmpty">{{ kpiDetailError }}</span>
                 <div v-else-if="kpiDetailTimes.length" class="errDetailGrid">
-                  <span v-for="(g, i) in kpiDetailTimes" :key="i" class="errDetailItem" :class="{ dtpItem: g.dtp }">{{ g.half }} {{ g.time }}{{ i <
+                  <span v-for="(g, i) in kpiDetailTimes" :key="i" class="errDetailItem" :class="{ dtpItem: g.dtp, ogItem: g.og }">{{ g.half }} {{ g.time }}{{ i <
                     kpiDetailTimes.length - 1 ? ',' : '' }}</span>
                 </div>
                 <div v-if="key === 'Shoot' && kpiDetailTimes.some(g => g.dtp)" class="dtpLegend"><i />DTP 슈팅</div>
-                <span v-else-if="!kpiDetailLoading && !kpiDetailError && !kpiDetailTimes.length" class="errDetailEmpty">{{ key === 'Goal' ? '골 기록 없음' : key === 'DTP' ? 'DTP 기록 없음' : '슈팅 기록 없음' }}</span>
+                <div v-if="key === 'Goal' && kpiDetailTimes.some(g => g.og)" class="dtpLegend ogLegend"><i />자책골</div>
+                <span v-if="!kpiDetailLoading && !kpiDetailError && !kpiDetailTimes.length" class="errDetailEmpty">{{ key === 'Goal' ? '골 기록 없음' : key === 'DTP' ? 'DTP 기록 없음' : '슈팅 기록 없음' }}</span>
               </div>
             </template>
           </div>
@@ -2943,7 +2956,17 @@ button {
   align-self: stretch;
   justify-self: stretch;
   display: grid;
+  grid-auto-flow: column;
+  justify-content: center;
+  gap: 4px;
   place-items: center
+}
+
+/* Goal 숫자에 포함된 자책골 수. 우리 팀·상대 팀 열 색과 무관하게 빨간색으로 보인다. */
+.ogCount {
+  color: rgba(248, 113, 113, .95);
+  font-size: .85em;
+  font-weight: 700
 }
 
 .kpiVal.mine {
@@ -2962,6 +2985,45 @@ button {
 
 .kpiVal.other {
   color: rgba(255, 255, 255, .45)
+}
+
+/* KPI를 아직 못 받은 반(전체·전반·후반)은 표를 흐리게 덮고 가운데에 스피너를 띄운다.
+   덮는 동안에는 행을 눌러 상세를 열 수 없다. */
+.kpis.kpisLoading {
+  position: relative
+}
+
+.kpis.kpisLoading .kpiRow {
+  opacity: .35
+}
+
+.kpiLoadingOverlay {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 10px;
+  border-radius: 6px;
+  background: rgba(24, 25, 28, .45);
+  color: rgba(255, 255, 255, .8);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: .02em
+}
+
+.kpiSpinner {
+  width: 28px;
+  height: 28px;
+  border: 3px solid rgba(255, 255, 255, .15);
+  border-top-color: #f0b429;
+  border-radius: 50%;
+  animation: lobbySpin .8s linear infinite
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .kpiSpinner { animation-duration: 2.4s }
 }
 
 .kpiRow.open {
@@ -3102,6 +3164,16 @@ button {
   height: 8px;
   border-radius: 50%;
   background: rgba(45, 212, 191, .88)
+}
+
+/* 자책골(OWN 득점) — Goal 목록에서 빨간 계열로 구분하고, DTP 와 같은 점 범례를 단다. */
+.errDetailItem.ogItem {
+  color: rgba(248, 113, 113, .95);
+  font-weight: 600
+}
+
+.ogLegend i {
+  background: rgba(248, 113, 113, .95)
 }
 
 .errDetailEmpty {
