@@ -820,13 +820,15 @@ test('edited row stays selected through live updates and a new pitch position fo
     await env.tick()
     await new Promise(setImmediate)
     assert.equal(env.peekId.value, 'r2')
-    assert.equal(env.historyPinned.value, true)
+    assert.equal(env.historyPinned.value, false)
+    assert.equal(env.clockSeconds.value, 1000)
     const savedScroll = table.scrollTop
     env.seconds.value = 1100
     env.receive([...env.records.value, { ...env.records.value[0], id: 'new-live', seconds: 1100 }])
     await env.tick()
     assert.equal(table.scrollTop, savedScroll)
     assert.equal(env.peekId.value, 'r2')
+    assert.equal(env.clockSeconds.value, 1100)
     env.clickPitch(shotPointer())
     await env.tick()
     await new Promise(setImmediate)

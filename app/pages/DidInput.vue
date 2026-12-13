@@ -522,7 +522,7 @@ onMounted(async () => {
   if (dirtyRecordIds.size) queueDraftSave()
   nextTick(() => {
     if (tableShown.value) {
-      if (tableEl.value && !historyPinned.value && !editingId.value && !playerPickFor.value) tableEl.value.scrollTop = tableEl.value.scrollHeight
+      if (tableEl.value && !historyPinned.value && !editingId.value && !peekId.value && !playerPickFor.value) tableEl.value.scrollTop = tableEl.value.scrollHeight
     } else if (tableEl.value) tableEl.value.scrollTop = tableEl.value.scrollHeight
     tableShown.value = true
     if (tableShowTimer) clearTimeout(tableShowTimer)
@@ -1334,8 +1334,10 @@ function applyEdit() {
     }
     game.value.records = records.value
     peekId.value = rec.id
-    historyPinned.value = true
-    anchorSeconds.value = rec.seconds
+    // Keep the edited row visible while the live clock resumes from the
+    // current match time. Completed-half correction still uses its fixed time.
+    historyPinned.value = isEditMode
+    anchorSeconds.value = isEditMode ? rec.seconds : null
     // 시간을 앞으로 당기면 그 줄은 위쪽(화면 밖)으로 옮겨가서 사라진 것처럼 보인다.
     // 옮겨간 자리로 표를 스크롤해 바로 확인할 수 있게 한다(No 옆 청록색 점과 함께 보인다).
     scrollRowIntoView(rec.id)
@@ -1526,7 +1528,7 @@ const pendingShot = ref<PendingShot | null>(null)
 // (rows 가 pendingPos/pendingShot 을 참조하므로, 이 둘이 선언된 뒤에 watch 를 걸어야 한다.)
 watch(() => rows.value.length, async (len, prevLen) => {
   // 구간을 고르는 중에는 새 기록이 들어와도 표를 움직이지 않는다.
-  if (historyPinned.value || editingId.value || playerPickFor.value || rangeMode.value) return
+  if (historyPinned.value || peekId.value || editingId.value || playerPickFor.value || rangeMode.value) return
   // 삭제 등으로 줄어들 때는 스크롤을 그대로 둔다 — 중간 기록(예: 417번)을 지웠는데
   // 맨 아래(마지막 기록)로 튀어 내려가지 않고 지운 자리를 계속 보여주도록.
   if (len < prevLen) return
@@ -1538,7 +1540,7 @@ watch(() => rows.value.length, async (len, prevLen) => {
     return
   }
   await nextTick()
-  if (historyPinned.value || editingId.value || playerPickFor.value || rangeMode.value) return
+  if (historyPinned.value || peekId.value || editingId.value || playerPickFor.value || rangeMode.value) return
   if (tableEl.value) tableEl.value.scrollTop = tableEl.value.scrollHeight
 })
 
