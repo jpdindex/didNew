@@ -17,6 +17,7 @@ type Assignment = {
   opponentName: string
   primaryUid: string | null
   started: boolean
+  completed: boolean
   participants: { uid: string; name: string; role: Role }[]
 }
 
@@ -105,7 +106,7 @@ onMounted(load)
 
       <div class="toolbar">
         <input v-model="keyword" class="search" type="search" placeholder="팀·분석관·리그·라운드(예: 9R)로 검색">
-        <p class="hint">진행 중인 경기는 부 분석관만 해제할 수 있습니다. 시작 전 주 분석관을 해제하면 같은 팀 배정이 모두 해제됩니다.</p>
+        <p class="hint">진행 중이거나 종료된 경기는 부 분석관만 해제할 수 있습니다. 시작 전 주 분석관을 해제하면 같은 팀 배정이 모두 해제됩니다.</p>
       </div>
 
       <p v-if="error" class="error">{{ error }}</p>
@@ -122,7 +123,7 @@ onMounted(load)
               <span class="vs">vs {{ item.opponentName }}</span>
             </span>
             <span class="gmId">{{ item.gmId }}</span>
-            <span class="status">{{ item.started ? '진행 중' : '시작 전' }}</span>
+            <span class="status">{{ item.completed ? '종료' : item.started ? '진행 중' : '시작 전' }}</span>
           </div>
           <div class="people">
             <div v-for="participant in item.participants" :key="participant.uid" class="person">

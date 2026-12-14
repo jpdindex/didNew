@@ -2574,6 +2574,25 @@ class JpdDidData:
                 continue
             drafts.append((snapshot, document, started))
 
+        final_keys = set()
+        for snapshot in self.db.collection_group("recordings").select(["status", "recorders"]).stream(retry=None, timeout=45):
+            document = snapshot.to_dict() or {}
+            parent = snapshot.reference.parent.parent
+            if (document.get("status") != "final" or snapshot.id not in {"H", "A"}
+                    or parent is None or parent.parent.id != "matches"):
+                continue
+            recorders = document.get("recorders") or {}
+            if not any(isinstance(entry, dict) and entry.get("rank") == "sub" for entry in recorders.values()):
+                continue
+            final_keys.add((parent.id, snapshot.id))
+            participants = {uid: {**entry, "role": {"main": "primary", "sub": "assistant", "manager": "manager"}.get(entry.get("rank"))}
+                            for uid, entry in recorders.items() if isinstance(entry, dict)}
+            drafts.append((snapshot, {"gmId": parent.id, "side": snapshot.id, "completed": True,
+                           "participants": participants,
+                           "primaryUid": next((uid for uid, entry in recorders.items()
+                                               if isinstance(entry, dict) and entry.get("rank") == "main"), None)}, True))
+        drafts = [item for item in drafts if item[1].get("completed") or
+                  (item[1]["gmId"], item[1]["side"]) not in final_keys]
         matches = self.get_documents_by_ids("matches", {str(document["gmId"]) for _, document, _ in drafts})
         teams = self.get_documents_by_ids("teams", {
             str(match.get(key) or "") for match in matches.values() for key in ("homeTeamId", "awayTeamId") if match.get(key)
@@ -2606,6 +2625,7 @@ class JpdDidData:
                 "opponentName": team_name(opponent_id),
                 "primaryUid": document.get("primaryUid"),
                 "started": started,
+                "completed": bool(document.get("completed")),
                 "participants": participants,
             })
         rows.sort(key=lambda item: (item["date"], item["kickoffTime"] or "", item["gmId"], item["side"]), reverse=True)
@@ -2621,12 +2641,34 @@ class JpdDidData:
         which carry the same lineup) so the next primary starts blank.
         """
         reference = self.db.collection("inputDrafts").document(self._input_draft_id(gm_id, side))
+        recording_ref = self.db.collection("matches").document(gm_id).collection("recordings").document(side)
 
         @firestore.transactional
         def release(transaction):
             snapshot = reference.get(transaction=transaction, retry=None, timeout=10)
             current = snapshot.to_dict() or {}
+            recording_snapshot = recording_ref.get(transaction=transaction, retry=None, timeout=10)
+            recording = recording_snapshot.to_dict() or {}
             participants = current.get("participants") if isinstance(current.get("participants"), dict) else {}
+            if recording.get("status") == "final":
+                recorders = recording.get("recorders") or {}
+                entry = recorders.get(user_id)
+                if not isinstance(entry, dict):
+                    raise BackendError("The analyst is not assigned to this team", status_code=404, code="assignment_not_found")
+                if entry.get("rank") != "sub":
+                    raise BackendError("Only an assistant assignment can be released after input starts", status_code=409, code="assignment_started")
+                recorders = {uid: values for uid, values in recorders.items() if uid != user_id}
+                transaction.update(recording_ref, {"recorders": recorders,
+                    "recorderIds": sorted(recorders, key=lambda uid: recorders[uid].get("rank") != "main")})
+                if snapshot.exists and user_id in participants:
+                    participants = {uid: values for uid, values in participants.items() if uid != user_id}
+                    transaction.update(reference, {"participants": participants,
+                        "primaryUid": None if current.get("primaryUid") == user_id else current.get("primaryUid"),
+                        "updatedAt": utc_now(), "updatedBy": released_by})
+                return {"completed": True, "recorders": recorders,
+                        "primaryUid": next((uid for uid, values in recorders.items() if values.get("rank") == "main"), None),
+                        "participants": {uid: {**values, "role": {"main": "primary", "sub": "assistant", "manager": "manager"}.get(values.get("rank"))}
+                                         for uid, values in recorders.items()}}
             if not snapshot.exists or current.get("liveClosed") or user_id not in participants:
                 raise BackendError("The analyst is not assigned to this team", status_code=404, code="assignment_not_found")
             started = self._draft_lifecycle(current) != "ready" or self._draft_has_records(reference, current, transaction=transaction)
@@ -2655,7 +2697,11 @@ class JpdDidData:
             return document
 
         document = release(self.db.transaction())
-        self.sync_input_summary_from_draft(gm_id, side, document)
+        if document.get("completed"):
+            summary = self._input_summary_reference(gm_id).get(field_paths=["score"], retry=None, timeout=10).to_dict() or {}
+            self.sync_input_summary_from_recording(gm_id, side, recorders=document["recorders"], score=summary.get("score") or {})
+        else:
+            self.sync_input_summary_from_draft(gm_id, side, document)
         return document
 
     def build_analyst_dashboard(
