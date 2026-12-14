@@ -15,6 +15,30 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from backend.system.system_firestore import BackendError, CurrentUser, get_firestore_client
 
 MANAGER_EMAILS = frozenset({'jpdindex@gmail.com'})
+MANAGER_NOTIFICATION_RECIPIENT = '__player_request_manager__'
+
+
+def request_notification_ref(db, recipient: str, kind: str, request_id: str):
+    return db.collection('playerRequestNotifications').document(recipient).collection('items').document(f'{kind}-{request_id}')
+
+
+def notify_manager(tx, db, request_id: str, request_type: str, player_name: str, team_name: str, requester_name: str):
+    kind = '등번호 변경' if request_type == 'NUMBER_CHANGE' else '선수 등록'
+    tx.create(request_notification_ref(db, MANAGER_NOTIFICATION_RECIPIENT, 'new', request_id), {
+        'requestId': request_id, 'title': f'신규 {kind} 요청이 왔습니다!',
+        'detail': f'{player_name} · {team_name}', 'requesterName': requester_name,
+        'createdAt': firestore.SERVER_TIMESTAMP,
+    })
+
+
+def notify_requester(tx, db, request_id: str, requester_uid: str, request_type: str, *, deleted: bool = False):
+    kind = '등번호 변경' if request_type == 'NUMBER_CHANGE' else '선수 등록'
+    tx.create(request_notification_ref(db, requester_uid, 'deleted' if deleted else 'approved', request_id), {
+        'requestId': request_id,
+        'title': f'{kind} 요청이 {"삭제" if deleted else "승인"}됐습니다.',
+        'detail': '요청 내역에서 확인하세요.' if not deleted else '관리자가 요청을 삭제했습니다.',
+        'createdAt': firestore.SERVER_TIMESTAMP,
+    })
 
 
 def normalize(value: str) -> str:
@@ -285,15 +309,31 @@ class PlayerRequestService:
             return self.submit_number_change(payload, user)
         labels = check_references(self.db, payload, first_division_only=True)
         ref = self.db.collection('playerRegistrationRequests').document()
+        requester_name = user.claims.get('name') or user.claims.get('email') or user.uid
 
         @firestore.transactional
         def save(tx):
             tx.create(ref, {'requestType': 'REGISTRATION', 'payload': payload.model_dump(), 'submittedPayload': payload.model_dump(), **labels, 'status': 'pending',
-                         'requestedBy': user.uid, 'requestedName': user.claims.get('name') or user.claims.get('email') or user.uid,
+                         'requestedBy': user.uid, 'requestedName': requester_name,
                          'createdAt': firestore.SERVER_TIMESTAMP, 'updatedAt': firestore.SERVER_TIMESTAMP,
                          'version': 1})
+            notify_manager(tx, self.db, ref.id, 'REGISTRATION', payload.name, labels['teamName'], requester_name)
             return {'id': ref.id, 'status': 'pending'}
         return save(self.db.transaction())
+
+    def list_notifications(self, user: CurrentUser):
+        recipient = MANAGER_NOTIFICATION_RECIPIENT if is_manager(user) else user.uid
+        snapshots = self.db.collection('playerRequestNotifications').document(recipient).collection('items').stream()
+        return sorted([{'id': snapshot.id, **(snapshot.to_dict() or {})} for snapshot in snapshots],
+                      key=lambda item: str(item.get('createdAt') or ''), reverse=True)[:30]
+
+    def dismiss_notification(self, notification_id: str, user: CurrentUser):
+        if not re.fullmatch(r'(?:new|approved|deleted)-[A-Za-z0-9_-]{1,100}', notification_id):
+            raise BackendError('알림 번호가 올바르지 않습니다.', 422, 'invalid_notification_id')
+        recipient = MANAGER_NOTIFICATION_RECIPIENT if is_manager(user) else user.uid
+        ref = self.db.collection('playerRequestNotifications').document(recipient).collection('items').document(notification_id)
+        ref.delete()
+        return {'id': notification_id, 'dismissed': True}
 
     def list(self, user: CurrentUser):
         query = self.db.collection('playerRegistrationRequests')
@@ -336,6 +376,8 @@ class PlayerRequestService:
             if row.get('status') != 'pending':
                 raise BackendError('승인된 요청은 선수 관리에서 선수를 삭제하세요.', 409, 'approved_request')
             tx.delete(ref)
+            tx.delete(request_notification_ref(self.db, MANAGER_NOTIFICATION_RECIPIENT, 'new', request_id))
+            notify_requester(tx, self.db, request_id, row['requestedBy'], row.get('requestType') or 'REGISTRATION', deleted=True)
             return {'id': request_id, 'deleted': True}
         return remove(self.db.transaction())
 
@@ -481,6 +523,8 @@ class PlayerRequestService:
                             'contractId': contract_ref.id, 'since': payload.fromDate.replace('-', '.')})
                 tx.set(revision_ref, {'version': revision.get('version', 0) + 1})
             tx.update(ref, {**audit, **labels, 'status': 'approved', 'payload': payload.model_dump(), 'playerId': player_id})
+            tx.delete(request_notification_ref(self.db, MANAGER_NOTIFICATION_RECIPIENT, 'new', request_id))
+            notify_requester(tx, self.db, request_id, current['requestedBy'], 'REGISTRATION')
             return {'id': request_id, 'status': 'approved', 'playerId': player_id}
         return publish(self.db.transaction())
 
@@ -511,6 +555,7 @@ class PlayerRequestService:
     def submit_number_change(self, payload: PlayerNumberChange, user: CurrentUser):
         labels = check_references(self.db, payload, first_division_only=True)
         ref = self.db.collection('playerRegistrationRequests').document()
+        requester_name = user.claims.get('name') or user.claims.get('email') or user.uid
 
         @firestore.transactional
         def save(tx):
@@ -518,8 +563,9 @@ class PlayerRequestService:
             tx.create(ref, {'requestType': 'NUMBER_CHANGE', 'payload': payload.model_dump(),
                 'submittedPayload': payload.model_dump(), **labels, 'playerName': (player.to_dict() or {}).get('name') or payload.playerId,
                 'status': 'pending', 'requestedBy': user.uid,
-                'requestedName': user.claims.get('name') or user.claims.get('email') or user.uid,
+                'requestedName': requester_name,
                 'createdAt': firestore.SERVER_TIMESTAMP, 'updatedAt': firestore.SERVER_TIMESTAMP, 'version': 1})
+            notify_manager(tx, self.db, ref.id, 'NUMBER_CHANGE', (player.to_dict() or {}).get('name') or payload.playerId, labels['teamName'], requester_name)
             return {'id': ref.id, 'status': 'pending'}
         return save(self.db.transaction())
 
@@ -576,6 +622,9 @@ class PlayerRequestService:
             tx.update(ref, {**audit, 'payload': payload.model_dump(),
                 'playerName': (player.to_dict() or {}).get('name') or payload.playerId,
                 **({'status': 'approved', 'playerId': payload.playerId} if decision.action == 'approve' else {})})
+            if decision.action == 'approve':
+                tx.delete(request_notification_ref(self.db, MANAGER_NOTIFICATION_RECIPIENT, 'new', request_id))
+                notify_requester(tx, self.db, request_id, current['requestedBy'], 'NUMBER_CHANGE')
             return {'id': request_id, 'status': 'approved' if decision.action == 'approve' else 'pending', 'playerId': payload.playerId}
         # Revalidate season membership when reviewing, just as on initial submission.
         stored = ref.get().to_dict() or {}

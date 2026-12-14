@@ -153,6 +153,11 @@ _firestore_probe_attempted = False
 logger = logging.getLogger(__name__)
 
 
+@lru_cache(maxsize=1)
+def _management_recorder_uid() -> str:
+    return auth.get_user_by_email('jpdindex@gmail.com', app=ensure_firebase_app()).uid
+
+
 def firebase_is_configured(settings: Settings | None = None) -> bool:
     settings = settings or get_settings()
     if settings.firebase_credentials_path:
@@ -2554,12 +2559,8 @@ class JpdDidData:
         return any(True for _ in snapshots)
 
     def list_input_assignments(self) -> list[dict[str, Any]]:
-        """Seat assignments still held on open Drafts, for the manager screen.
-
-        Only a Draft that has not started (lifecycle ready, no record yet) can
-        be released, so only those sessions are returned.
-        """
-        drafts: list[tuple[Any, dict[str, Any]]] = []
+        """Show pre-start seats and removable assistants on active Drafts."""
+        drafts: list[tuple[Any, dict[str, Any], bool]] = []
         for snapshot in self.db.collection("inputDrafts").stream(retry=None, timeout=45):
             document = snapshot.to_dict() or {}
             participants = document.get("participants")
@@ -2567,12 +2568,13 @@ class JpdDidData:
                 continue
             if not isinstance(participants, dict) or not participants:
                 continue
-            # Started or finished sessions cannot be released, so they are not listed.
-            if self._draft_lifecycle(document) != "ready" or self._draft_has_records(snapshot.reference, document):
+            started = self._draft_lifecycle(document) != "ready" or self._draft_has_records(snapshot.reference, document)
+            if started and not any(isinstance(values, dict) and values.get('role') == 'assistant'
+                                   for values in participants.values()):
                 continue
-            drafts.append((snapshot, document))
+            drafts.append((snapshot, document, started))
 
-        matches = self.get_documents_by_ids("matches", {str(document["gmId"]) for _, document in drafts})
+        matches = self.get_documents_by_ids("matches", {str(document["gmId"]) for _, document, _ in drafts})
         teams = self.get_documents_by_ids("teams", {
             str(match.get(key) or "") for match in matches.values() for key in ("homeTeamId", "awayTeamId") if match.get(key)
         })
@@ -2583,7 +2585,7 @@ class JpdDidData:
 
         role_order = {"primary": 0, "assistant": 1, "manager": 2}
         rows: list[dict[str, Any]] = []
-        for snapshot, document in drafts:
+        for snapshot, document, started in drafts:
             gm_id, side = str(document["gmId"]), document["side"]
             match = matches.get(gm_id, {})
             home_id, away_id = str(match.get("homeTeamId") or ""), str(match.get("awayTeamId") or "")
@@ -2603,13 +2605,14 @@ class JpdDidData:
                 "teamName": team_name(team_id),
                 "opponentName": team_name(opponent_id),
                 "primaryUid": document.get("primaryUid"),
+                "started": started,
                 "participants": participants,
             })
         rows.sort(key=lambda item: (item["date"], item["kickoffTime"] or "", item["gmId"], item["side"]), reverse=True)
         return rows
 
     def release_input_assignment(self, gm_id: str, side: Side, *, user_id: str, released_by: str) -> dict[str, Any]:
-        """Remove an analyst seat from a Draft that has not started.
+        """Remove a seat before input starts, or an assistant seat afterward.
 
         Releasing the primary empties the whole team seat (assistant and
         managers included): nobody may stay on a Draft without its primary.
@@ -2626,8 +2629,9 @@ class JpdDidData:
             participants = current.get("participants") if isinstance(current.get("participants"), dict) else {}
             if not snapshot.exists or current.get("liveClosed") or user_id not in participants:
                 raise BackendError("The analyst is not assigned to this team", status_code=404, code="assignment_not_found")
-            if self._draft_lifecycle(current) != "ready" or self._draft_has_records(reference, current, transaction=transaction):
-                raise BackendError("Only an assignment before kickoff can be released", status_code=409, code="assignment_started")
+            started = self._draft_lifecycle(current) != "ready" or self._draft_has_records(reference, current, transaction=transaction)
+            if started and (participants[user_id].get('role') != 'assistant' or user_id == current.get('primaryUid')):
+                raise BackendError("Only an assistant assignment can be released after input starts", status_code=409, code="assignment_started")
             primary_uid = current.get("primaryUid")
             clear_setup = participants[user_id].get("role") == "primary" or user_id == primary_uid
             substitutions = list(transaction.get(reference.collection("substitutions").limit(500))) if clear_setup else []
@@ -2698,6 +2702,7 @@ class JpdDidData:
                     return moment.astimezone(kst).strftime("%Y%m%d")
             return ""
 
+        management_uid = _management_recorder_uid()
         from_key = normalized_date(date_from)
         to_key = normalized_date(date_to)
         # Only DID-input recordings carry a recorders map; legacy SQL imports
@@ -2720,7 +2725,7 @@ class JpdDidData:
                     "level": "advanced",
                 }
                 for uid, entry in recorders.items()
-                if isinstance(entry, dict) and entry.get("rank") in {"main", "sub"}
+                if uid != management_uid and isinstance(entry, dict) and entry.get("rank") in {"main", "sub"}
             ]
             if participant_rows:
                 recordings.append((snapshot.reference, match_ref.id, snapshot.id, document, participant_rows))

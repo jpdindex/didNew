@@ -499,7 +499,7 @@ function inputPageEnvironment(resumeHalf = '전반', transport = async () => ({}
     throw new Error(`Unexpected page import ${name}`)
   } })
   vm.runInContext(transformSync(script, { loader: 'ts', format: 'cjs', target: 'es2022' }).code, context)
-  const api = vm.runInContext('({ clickRecord, pinHistory, followLatestRecords, openPlayerPick, openEdit, startPress, movePress, endPress, cancelPress, stepSeconds, clickPitch, clickAct, records, rows, peekId, historyPinned, anchorSeconds, clockSeconds, seconds, editingId, playerPickFor, outfieldPickAreas, pickGoalkeeper, subPickPlayers, pendingPos, isPrimary, tableEl })', context)
+  const api = vm.runInContext('({ clickRecord, pinHistory, followLatestRecords, openPlayerPick, openEdit, startPress, movePress, endPress, cancelPress, stepSeconds, clickPitch, clickAct, records, rows, peekId, historyPinned, anchorSeconds, clockSeconds, seconds, editingId, playerPickFor, outfieldPickAreas, pickGoalkeeper, subPickPlayers, pendingPos, isPrimary, tableEl, errorTimeRows, jumpToErrorTime, jumpedErrorIds })', context)
   const receive = text.match(/applyRecords: \(remoteRecords\) => \{([\s\S]*?)\r?\n    },\r?\n    applyCards/)[1]
   vm.runInContext(`globalThis.receiveRemoteRecords = (remoteRecords) => { const isCurrentSession = () => true; ${receive} }`, context)
   const shots = vm.runInContext('({ clickOuterZone, clickGoalFrame, selectOuterMiss, confirmGoalFrame, applyEdit, cancelEdit, confirmOuterPosition, cancelOuterPosition, pendingOuterResult, pendingShot, editSeconds, stepEditSecond, displayClock, clearPendingEntry })', context)
@@ -782,6 +782,27 @@ test('assistant stays on a historical time and row while live records continue a
     assert.equal(env.historyPinned.value, false)
     assert.equal(env.clockSeconds.value, 1100)
     assert.equal(env.tableEl.value.scrollTop, 900)
+  } finally { env.dispose() }
+})
+
+test('Error-Time lists duplicate seconds and jumps to both matching log rows', async () => {
+  const env = inputPageEnvironment()
+  try {
+    env.records.value[2].seconds = 10
+    env.records.value[3].seconds = 10
+    assert.equal(env.errorTimeRows.value.length, 1)
+    assert.equal(env.errorTimeRows.value[0].time, '00:10')
+    assert.deepEqual(Array.from(env.errorTimeRows.value[0].ids), ['r1', 'r2', 'r3'])
+    const table = { scrollTop: 0, clientHeight: 400,
+      querySelector: selector => selector === '.thead' ? { offsetHeight: 40 }
+        : { offsetTop: 300, offsetHeight: 40 } }
+    env.tableEl.value = table
+    env.jumpToErrorTime(env.errorTimeRows.value[0].ids)
+    await env.tick()
+    await env.tick()
+    await new Promise(setImmediate)
+    assert.equal(table.scrollTop, 100)
+    assert.deepEqual(Array.from(env.jumpedErrorIds.value), ['r1', 'r2', 'r3'])
   } finally { env.dispose() }
 })
 

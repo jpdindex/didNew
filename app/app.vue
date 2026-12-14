@@ -111,6 +111,7 @@ onUnmounted(() => window.removeEventListener('focusout', fitCanvas))
       <NuxtPage />
     </div>
   </main>
+  <PlayerRequestAlerts />
 </template>
 
 <style>

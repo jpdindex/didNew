@@ -47,6 +47,7 @@ service cloud.firestore {
     // Registration requests and revision markers are served by the authenticated
     // API. Clients cannot bypass review by writing approval or roster data.
     match /playerRegistrationRequests/{document=**} { allow read, write: if false; }
+    match /playerRequestNotifications/{document=**} { allow read, write: if false; }
     match /playerRegistrationRosterVersions/{document=**} { allow read, write: if false; }
     match /GoalAalysis/{document=**} { allow read, write: if false; }
     match /stadiums/{document=**} { allow read: if signedIn(); allow write: if manager(); }

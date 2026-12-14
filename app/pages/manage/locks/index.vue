@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 경기 배정 변경 — 세팅 저장으로 잡힌 분석관 배정(inputDrafts.participants)을
 // 해제한다. 예전에는 다른 경기를 맡아야 할 때 Firestore 에서 직접 지웠다.
-// 목록·해제 모두 시작 전(ready, 기록 없음) 경기만 서버가 다룬다. 주 분석관을 해제하면
+// 시작된 경기에서는 부 분석관만 해제한다. 시작 전 주 분석관을 해제하면
 // 그 팀(홈/원정)의 부 분석관·매니저까지 모두 비운다.
 // TODO: 관리 화면 권한 정책이 확정되면 이 화면에도 별도 관리자 접근 제어를 둔다.
 
@@ -16,6 +16,7 @@ type Assignment = {
   teamName: string
   opponentName: string
   primaryUid: string | null
+  started: boolean
   participants: { uid: string; name: string; role: Role }[]
 }
 
@@ -77,7 +78,7 @@ async function release(item: Assignment, participant: Assignment['participants']
   } catch (cause) {
     const code = (cause as { code?: string }).code
     error.value = code === 'assignment_started'
-      ? '이미 시작된 경기라 해제할 수 없습니다.'
+      ? '입력이 시작된 경기에서는 부 분석관만 해제할 수 있습니다.'
       : cause instanceof Error ? cause.message : '배정 해제에 실패했습니다.'
     await load()
   } finally {
@@ -104,13 +105,13 @@ onMounted(load)
 
       <div class="toolbar">
         <input v-model="keyword" class="search" type="search" placeholder="팀·분석관·리그·라운드(예: 9R)로 검색">
-        <p class="hint">시작 전 경기만 표시됩니다. 주 분석관을 해제하면 같은 팀의 부 분석관도 함께 해제됩니다.</p>
+        <p class="hint">진행 중인 경기는 부 분석관만 해제할 수 있습니다. 시작 전 주 분석관을 해제하면 같은 팀 배정이 모두 해제됩니다.</p>
       </div>
 
       <p v-if="error" class="error">{{ error }}</p>
 
       <div class="list">
-        <p v-if="!loading && !filtered.length" class="empty">시작 전 배정된 경기가 없습니다.</p>
+        <p v-if="!loading && !filtered.length" class="empty">해제할 수 있는 배정이 없습니다.</p>
         <article v-for="item in filtered" :key="`${item.gmId}_${item.side}`" class="card">
           <div class="cardHead">
             <span class="date">{{ [item.date || '-', item.kickoffTime].filter(Boolean).join(' ') }}</span>
@@ -121,13 +122,13 @@ onMounted(load)
               <span class="vs">vs {{ item.opponentName }}</span>
             </span>
             <span class="gmId">{{ item.gmId }}</span>
-            <span class="status">시작 전</span>
+            <span class="status">{{ item.started ? '진행 중' : '시작 전' }}</span>
           </div>
           <div class="people">
             <div v-for="participant in item.participants" :key="participant.uid" class="person">
               <span class="role" :class="participant.role">{{ roleLabels[participant.role] ?? participant.role }}</span>
               <span class="name">{{ participant.name }}</span>
-              <button
+              <button v-if="!item.started || participant.role === 'assistant'"
                 class="releaseBtn"
                 :disabled="releasingKey !== null"
                 @click="askRelease(item, participant)"
@@ -170,6 +171,7 @@ onMounted(load)
           </div>
         </div>
         <p class="dialogQuestion">이 배정을 해제하시겠습니까?</p>
+        <p v-if="pendingRelease.item.started" class="dialogQuestion">해제한 계정은 최종 분석관 명단에서 제외됩니다. 경기 입력 기록은 유지됩니다.</p>
         <div class="dialogActions">
           <button class="dialogCancel" @click="pendingRelease = null">취소</button>
           <button class="dialogConfirm" @click="confirmRelease">배정 해제</button>

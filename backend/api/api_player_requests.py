@@ -70,6 +70,16 @@ def list_requests(user: User):
     return {'requests': PlayerRequestService().list(user)}
 
 
+@router.get('/notifications')
+def list_notifications(user: User):
+    return {'notifications': PlayerRequestService().list_notifications(user)}
+
+
+@router.delete('/notifications/{notification_id}')
+def dismiss_notification(notification_id: str, user: User):
+    return PlayerRequestService().dismiss_notification(notification_id, user)
+
+
 @router.post('')
 def submit(payload: PlayerRegistration | PlayerNumberChange, user: User):
     return PlayerRequestService().submit(payload, user)

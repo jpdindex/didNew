@@ -18,6 +18,7 @@ import {
 const OTHER_LEAGUE = '__OTHER_LEAGUE__'
 
 const { $db, $auth } = useNuxtApp()
+const route = useRoute()
 const manager = computed(() => canAccessManagement($auth.currentUser?.email))
 const { request: backendRequest } = useBackendApi()
 let newPlayerRequestId = ''
@@ -296,6 +297,20 @@ onMounted(async () => {
     loadError.value = e instanceof Error ? e.message : String(e)
   }
   await loadPlayers()
+  const playerId = String(route.query.playerId || '')
+  if (/^\d{10}$/.test(playerId)) {
+    loadError.value = ''
+    nameSearch.value = playerId
+    await nextTick()
+    clearTimeout(searchTimer)
+    await runNameSearch(playerId)
+    const player = filteredRows.value.find(row => row.player.id === playerId)
+    if (player) {
+      await toggleDetail(player)
+      await nextTick()
+      document.getElementById(`player-detail-${playerId}`)?.scrollIntoView({ block: 'center' })
+    } else if (!loadError.value) loadError.value = `p_id ${playerId} 선수를 찾을 수 없습니다.`
+  }
 })
 watch([selectedLeague, selectedSeason, selectedTeamFilter], () => { closeDetail(); loadPlayers() })
 // 리그를 바꾸면 그 리그에 없는 팀이 필터에 남아있을 수 있으니 초기화한다.
@@ -335,7 +350,7 @@ function setEditFieldsFromRow(r: { player: PlayerRow }) {
 }
 
 async function toggleDetail(r: { player: PlayerRow; contracts: PlayerContract[] }) {
-  if (loading.value || profileLoading.value || !r.player.name) return
+  if (loading.value || (!nameSearch.value.trim() && profileLoading.value) || !r.player.name) return
   if (selectedPlayerId.value === r.player.id) { closeDetail(); return }
   isEditingDetail.value = false
   transferOpen.value = false
@@ -782,7 +797,7 @@ async function submitAddPlayer() {
             <span>{{ r.player.nation || '-' }}</span>
             <span>{{ r.player.birth || '-' }}</span>
           </div>
-          <div v-if="selectedPlayerId === r.player.id" class="detail">
+          <div v-if="selectedPlayerId === r.player.id" :id="`player-detail-${r.player.id}`" class="detail">
             <div class="detailHead">
               <h2>{{ r.player.name }} 상세 정보 <small class="playerIdCell">p_id: {{ r.player.id }}</small></h2>
               <div class="detailActions">

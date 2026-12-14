@@ -863,17 +863,35 @@ const dtpRecordIds = computed(() => new Set(analysis.value.paths.filter(p => p.t
 const shootRows = computed(() => rows.value
   .filter(r => !r.draft && SHOOT_KEYS.has(r.act))
   .map(r => ({ ...r, isDtp: dtpRecordIds.value.has(r.id) })))
+// 대기방 Error-Time과 같은 기준: 현재 half에서 같은 초에 기록이 둘 이상 있다.
+const errorTimeRows = computed(() => {
+  const bySecond = new Map<number, { id: string; no: number }[]>()
+  visibleRecords.value.forEach((record, index) => {
+    const group = bySecond.get(record.seconds) ?? []
+    group.push({ id: record.id, no: index + 1 })
+    bySecond.set(record.seconds, group)
+  })
+  return [...bySecond.entries()]
+    .filter(([, group]) => group.length > 1)
+    .map(([seconds, group]) => ({ seconds, time: formatMatchClock(seconds, halfCode.value),
+      ids: group.map(record => record.id), nos: group.map(record => record.no) }))
+    .sort((a, b) => a.seconds - b.seconds)
+})
 const shootMenuOpen = ref(false)
 const shootMenuEl = ref<HTMLElement | null>(null)
+const errorTimeMenuOpen = ref(false)
+const errorTimeMenuEl = ref<HTMLElement | null>(null)
 const jumpedRowId = ref<string | null>(null)
+const jumpedErrorIds = ref(new Set<string>())
 let jumpedTimer: ReturnType<typeof setTimeout> | undefined
 // 목록 바깥을 누르면 닫는다.
 function closeShootMenuOnOutside(e: PointerEvent) {
-  if (shootMenuEl.value?.contains(e.target as Node)) return
+  if (shootMenuEl.value?.contains(e.target as Node) || errorTimeMenuEl.value?.contains(e.target as Node)) return
   shootMenuOpen.value = false
+  errorTimeMenuOpen.value = false
 }
-watch(shootMenuOpen, open => {
-  if (open) document.addEventListener('pointerdown', closeShootMenuOnOutside, true)
+watch([shootMenuOpen, errorTimeMenuOpen], ([shootOpen, errorOpen]) => {
+  if (shootOpen || errorOpen) document.addEventListener('pointerdown', closeShootMenuOnOutside, true)
   else document.removeEventListener('pointerdown', closeShootMenuOnOutside, true)
 })
 onBeforeUnmount(() => {
@@ -884,8 +902,18 @@ function jumpToShoot(id: string) {
   shootMenuOpen.value = false
   scrollRowIntoView(id)
   jumpedRowId.value = id
+  jumpedErrorIds.value = new Set()
   clearTimeout(jumpedTimer)
   jumpedTimer = setTimeout(() => { jumpedRowId.value = null }, 1600)
+}
+function jumpToErrorTime(ids: string[]) {
+  errorTimeMenuOpen.value = false
+  if (!ids.length) return
+  scrollRowIntoView(ids[0]!)
+  jumpedRowId.value = null
+  jumpedErrorIds.value = new Set(ids)
+  clearTimeout(jumpedTimer)
+  jumpedTimer = setTimeout(() => { jumpedErrorIds.value = new Set() }, 1600)
 }
 
 // 최신 기록이 맨 아래에 쌓이므로, 기록이 늘면 표를 아래로 붙여준다.
@@ -3154,7 +3182,7 @@ async function finishHalf() {
             </div>
             <div class="tbody">
               <div v-for="r in rows" :key="r.id" class="trow" :data-row-id="r.id"
-                :class="{ pending: r.isDap, editing: editingId === r.id, peeking: peekId === r.id, rangeSel: rangeMode && rangeSelectedIds.has(r.id), rangeAnchor: rangeMode && r.id === rangeStartId && !rangeEndId, draft: r.draft, jumped: jumpedRowId === r.id, justEntered: justEnteredId === r.id }"
+                :class="{ pending: r.isDap, editing: editingId === r.id, peeking: peekId === r.id, rangeSel: rangeMode && rangeSelectedIds.has(r.id), rangeAnchor: rangeMode && r.id === rangeStartId && !rangeEndId, draft: r.draft, jumped: jumpedRowId === r.id || jumpedErrorIds.has(r.id), justEntered: justEnteredId === r.id }"
                 @pointerdown="!r.draft && startPress(r.id, $event)" @pointerup="!r.draft && endPress(r.id, $event)"
                 @pointermove="movePress" @pointercancel="cancelPress" @lostpointercapture="cancelPress" @contextmenu.prevent>
                 <template v-if="editingId === r.id">
@@ -3453,11 +3481,11 @@ async function finishHalf() {
                   @contextmenu.prevent><b>{{ a.k }}</b><span>{{ a.label }}</span></button>
               </div>
 
-              <div v-if="!sizeUp || isEditMode || editingId || pendingOuterResult || cardPlayerEditTarget || editingSubIndex !== null" class="liveRoomGap" :class="{ menuOpen: shootMenuOpen }">
+              <div v-if="!sizeUp || isEditMode || editingId || pendingOuterResult || cardPlayerEditTarget || editingSubIndex !== null" class="liveRoomGap" :class="{ menuOpen: shootMenuOpen || errorTimeMenuOpen }">
                 <!-- 슈팅 기록 바로가기(왼쪽 끝): 고르면 기록표가 그 행으로 스크롤된다 -->
                 <div v-if="isEditMode" ref="shootMenuEl" class="shootJump">
                     <button class="scoreTool shootJumpBtn" :class="{ on: shootMenuOpen }" :disabled="!shootRows.length"
-                      @click="shootMenuOpen = !shootMenuOpen">
+                      @click="errorTimeMenuOpen = false; shootMenuOpen = !shootMenuOpen">
                       {{ shootRows.length ? `슈팅 기록 ${shootRows.length}` : '슈팅 기록 없음' }}<i class="caret">▾</i>
                     </button>
                     <div v-if="shootMenuOpen" class="shootMenu">
@@ -3469,6 +3497,19 @@ async function finishHalf() {
                         <span class="shootRes">{{ s.result === 'GOAL' ? 'G' : s.result }}</span>
                       </button>
                     </div>
+                </div>
+                <div v-if="isEditMode" ref="errorTimeMenuEl" class="shootJump">
+                  <button class="scoreTool shootJumpBtn" :class="{ on: errorTimeMenuOpen }" :disabled="!errorTimeRows.length"
+                    @click="shootMenuOpen = false; errorTimeMenuOpen = !errorTimeMenuOpen">
+                    Error-Time {{ errorTimeRows.length }}<i class="caret">▾</i>
+                  </button>
+                  <div v-if="errorTimeMenuOpen" class="shootMenu errorTimeMenu">
+                    <button v-for="item in errorTimeRows" :key="item.seconds" class="shootItem errorTimeItem"
+                      @click="jumpToErrorTime(item.ids)">
+                      <span class="shootTime">{{ halfCode }} {{ item.time }}</span>
+                      <span class="errorTimeNos">No. {{ item.nos.join(', ') }}</span>
+                    </button>
+                  </div>
                 </div>
                 <LiveRoomStatus v-if="editingId || pendingOuterResult || cardPlayerEditTarget || editingSubIndex !== null" compact :status="roomStatus" @accept-server="acceptServer" @keep-local="keepLocal" />
                 <!-- 수정 화면의 기록 더보기·구간 수정은 골대 위에 둔다 (스코어바에 두면 팀 이름이 밀려나고, 경기장 아래에 두면 코너 위치 입력과 겹친다) -->
@@ -6052,6 +6093,16 @@ section.right h1 {
 
 .shootItem:active {
   background: rgba(240, 180, 41, .18)
+}
+
+.errorTimeItem {
+  grid-template-columns: 1fr auto;
+}
+
+.errorTimeNos {
+  color: #aeb6c0;
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 .shootTime {

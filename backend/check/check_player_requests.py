@@ -51,6 +51,9 @@ class Reference:
     def set(self, values, **kwargs):
         self.db.documents[self.path] = deepcopy(values)
 
+    def delete(self):
+        self.db.documents.pop(self.path, None)
+
 
 class Collection:
     def __init__(self, db, path, predicate=None):
@@ -175,6 +178,36 @@ def test_submission_only_stages_request_and_owner_reads_only_own(db, payload):
     assert [r['id'] for r in service.list(analyst)] == [request_id]
     assert service.list(CurrentUser(uid='other', claims={})) == []
     assert len(service.list(manager)) == 1
+
+
+def test_registration_notifications_follow_request_and_are_private(db, payload):
+    service, request_id = submitted(db, payload)
+    manager_alerts = service.list_notifications(manager)
+    assert len(manager_alerts) == 1
+    assert manager_alerts[0]['requestId'] == request_id
+    assert '신규 선수 등록 요청' in manager_alerts[0]['title']
+    assert manager_alerts[0]['requesterName'] == '분석관'
+    assert manager_alerts[0]['createdAt'] == db.documents[f'playerRegistrationRequests/{request_id}']['createdAt']
+    assert service.list_notifications(analyst) == []
+    service.dismiss_notification(manager_alerts[0]['id'], analyst)
+    assert len(service.list_notifications(manager)) == 1
+    service.review(request_id, ReviewDecision(action='approve', version=1), manager)
+    assert service.list_notifications(manager) == []
+    analyst_alerts = service.list_notifications(analyst)
+    assert len(analyst_alerts) == 1
+    assert '승인' in analyst_alerts[0]['title']
+    with pytest.raises(BackendError):
+        service.dismiss_notification('../manager', analyst)
+    service.dismiss_notification(analyst_alerts[0]['id'], analyst)
+    assert service.list_notifications(analyst) == []
+
+
+def test_deleting_pending_request_notifies_requester(db, payload):
+    service, request_id = submitted(db, payload)
+    service.delete_request(request_id, manager)
+    assert service.list_notifications(manager) == []
+    alerts = service.list_notifications(analyst)
+    assert len(alerts) == 1 and alerts[0]['id'] == f'deleted-{request_id}'
 
 
 def test_manager_can_delete_pending_request_without_creating_player(db, payload):
@@ -544,12 +577,16 @@ def test_number_request_only_stages_and_approval_splits_number_periods_atomicall
     assert db.documents['players/P'] == before_player
     assert db.documents['players/P/contracts/C']['no'] == '10'
     assert db.documents[f'playerRegistrationRequests/{request_id}']['requestType'] == 'NUMBER_CHANGE'
+    assert '등번호 변경' in service.list_notifications(manager)[0]['title']
+    assert service.list_notifications(manager)[0]['requesterName'] == '분석관'
     # No previously published RAW or input setup may be modified by approval.
     db.documents['matches/M/recordings/H'] = {'lineup': {'P': {'no': '10'}}}
     db.documents['inputDrafts/M_H'] = {'setup': {'lineup': [{'playerId': 'P', 'no': '10'}]}}
     before_input = {path: deepcopy(value) for path, value in db.documents.items() if path.startswith(('matches/', 'inputDrafts/'))}
     decision = ReviewDecision(action='approve', version=1)
     approved = service.review(request_id, decision, manager)
+    assert service.list_notifications(manager) == []
+    assert '등번호 변경' in service.list_notifications(analyst)[0]['title']
     assert approved['playerId'] == 'P'
     assert db.documents['players/P/contracts/C']['to'] == '2026.09.30'
     next_id = 'number-request-' + request_id
