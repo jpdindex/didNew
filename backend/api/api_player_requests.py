@@ -3,7 +3,7 @@ from hmac import compare_digest
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request, Security
-from firebase_admin import auth
+from firebase_admin import auth, firestore
 from pydantic import BaseModel, Field
 
 from backend.system.system_firestore import (
@@ -35,6 +35,10 @@ def manager_user(user: User) -> CurrentUser:
 
 
 ManagerUser = Annotated[CurrentUser, Depends(manager_user)]
+
+
+class RosterVersionRequest(BaseModel):
+    teamIds: list[Annotated[str, Field(pattern=r'^[A-Za-z0-9-]{2,32}$')]] = Field(min_length=1, max_length=100)
 
 
 def management_operator(
@@ -95,6 +99,19 @@ def delete_player(player_id: str, confirmation: PlayerDeleteConfirmation, user: 
 @router.delete('/{request_id}')
 def delete_request(request_id: str, user: ManagerUser):
     return PlayerRequestService().delete_request(request_id, user)
+
+
+@router.post('/roster-version')
+def invalidate_rosters(payload: RosterVersionRequest, _: ManagerUser):
+    """Invalidate cached match-date squads after a manager edits contracts in Firestore."""
+    team_ids = list(dict.fromkeys(payload.teamIds))
+    db = PlayerRequestService().db
+    batch = db.batch()
+    for team_id in team_ids:
+        reference = db.collection('playerRegistrationRosterVersions').document(team_id)
+        batch.set(reference, {'version': firestore.Increment(1)}, merge=True)
+    batch.commit()
+    return {'teamIds': team_ids}
 
 
 @router.post('/{request_id}/review')

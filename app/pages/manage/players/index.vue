@@ -23,6 +23,15 @@ const { request: backendRequest } = useBackendApi()
 let newPlayerRequestId = ''
 const db = $db as Firestore
 
+async function invalidatePlayerRosters(teamIds: string[]) {
+  const unique = [...new Set(teamIds.filter(Boolean))]
+  if (!unique.length) return
+  await backendRequest('/api/v1/player-requests/roster-version', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ teamIds: unique }),
+  })
+}
+
 type TeamRow = TeamDoc & { id: string }
 
 const LEAGUES = [
@@ -395,6 +404,7 @@ async function applyEditDetail() {
       }, { merge: true })
     }
     await batch.commit()
+    await invalidatePlayerRosters(detailContracts.value.map(c => c.teamId))
     Object.assign(r.player, patch)
     if (currentContract) {
       currentContract.pos = nextPos
@@ -456,6 +466,7 @@ async function submitTransfer() {
         currency: transferForm.value.fee ? transferForm.value.currency : undefined,
       })
     }
+    await invalidatePlayerRosters([currentTeamId, targetTeamId === OTHER_LEAGUE ? '' : targetTeamId])
     await loadDetailContracts()
     await loadPlayers()
     transferOpen.value = false
@@ -475,6 +486,7 @@ async function submitRetire() {
   detailError.value = ''
   try {
     await retirePlayer(db, r.player.id)
+    await invalidatePlayerRosters([currentClubContract(detailContracts.value)?.teamId ?? r.player.currentTeamId ?? ''])
     await loadDetailContracts()
     await loadPlayers()
   } catch (e) {
@@ -502,6 +514,7 @@ async function submitEditContract() {
       from: editContract.value.from.trim(), to: editContract.value.current ? null : (editContract.value.to.trim() || null),
       no: editContract.value.no.trim() || null, pos: editContract.value.pos.trim() || null,
     })
+    await invalidatePlayerRosters([detailContracts.value.find(c => c.id === editingContractId.value)?.teamId ?? ''])
     // 저장이 끝난 즉시 편집창을 닫아 적용 여부를 바로 알 수 있게 한다.
     editingContractId.value = null
     await loadDetailContracts()
@@ -518,6 +531,7 @@ async function removeContract(c: PlayerContract) {
   if (!confirm(`${teamLabel(c.teamId)} 계약(${c.from} ~ ${c.to ?? '진행중'})을 삭제하시겠습니까?`)) return
   try {
     await deletePlayerContract(db, r.player.id, c.id)
+    await invalidatePlayerRosters([c.teamId])
     await loadDetailContracts()
   } catch (e) {
     detailError.value = e instanceof Error ? e.message : String(e)

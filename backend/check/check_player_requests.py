@@ -2,6 +2,7 @@
 from copy import deepcopy
 from functools import wraps
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 import re
 
 from fastapi import FastAPI
@@ -14,6 +15,16 @@ from backend.api import api_player_requests as api
 from backend.system import system_player_requests as registration
 from backend.system.system_firestore import BackendError, CurrentUser, JpdDidData
 from backend.system.system_player_requests import PlayerRegistration, PlayerNumberChange, DirectPlayerRegistration, PlayerRequestService, ReviewDecision
+
+
+def test_manager_roster_invalidation_bumps_each_team_once(monkeypatch):
+    db = MagicMock()
+    monkeypatch.setattr(api, 'PlayerRequestService', lambda: SimpleNamespace(db=db))
+    result = api.invalidate_rosters(api.RosterVersionRequest(teamIds=['S-AT', 'S-ML', 'S-AT']), None)
+    assert result == {'teamIds': ['S-AT', 'S-ML']}
+    assert db.batch.return_value.set.call_count == 2
+    assert [call.args[0] for call in db.collection.return_value.document.call_args_list] == ['S-AT', 'S-ML']
+    db.batch.return_value.commit.assert_called_once_with()
 
 
 class Snapshot:

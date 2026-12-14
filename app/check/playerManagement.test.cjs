@@ -88,6 +88,16 @@ function pageFunctions(names, globals) {
   vm.runInContext(transformSync(code, { loader: 'ts', format: 'cjs' }).code, context)
   return context
 }
+
+test('contract edits invalidate each affected team through the manager API', async () => {
+  const calls = []
+  const context = pageFunctions(['invalidatePlayerRosters'], {
+    backendRequest: async (path, options) => calls.push({ path, body: JSON.parse(options.body) }),
+  })
+  await context.invalidatePlayerRosters(['S-AT', 'S-ML', 'S-AT', ''])
+  assert.equal(calls[0].path, '/api/v1/player-requests/roster-version')
+  assert.deepEqual(Array.from(calls[0].body.teamIds), ['S-AT', 'S-ML'])
+})
 const ref = value => ({ value })
 
 test('manual player registration uses the server numeric allocator with a stable retry key', async () => {
