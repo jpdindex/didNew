@@ -146,6 +146,8 @@ function open(item: PlayerRegistrationRequest) {
 }
 
 async function submit() {
+  if (!form.value.teamId) { error.value = '목록에서 팀을 선택하세요.'; return }
+  if (!isNumberChange.value && !form.value.no) { error.value = '목록에서 등번호를 선택하세요.'; return }
   if (!isNumberChange.value && !form.value.nation) { error.value = '국적을 목록에서 선택하세요.'; return }
   if (isNumberChange.value && (!numberForm.value.playerId || !numberForm.value.contractId)) { error.value = '선수와 시즌 소속을 확인하세요.'; return }
   busy.value = true; error.value = ''; message.value = ''
@@ -175,6 +177,8 @@ async function review(action: 'approve' | 'edit') {
   if (isNumberChange.value && action === 'approve' && !numberForm.value.changeDate) { error.value = '승인 전에 등번호 변경 날짜를 확인해 입력하세요.'; return }
   if (!isNumberChange.value && action === 'approve' && !duplicateChecked.value) { error.value = '승인 전에 기존 선수 중복 확인을 눌러주세요.'; return }
   if (!isNumberChange.value && action === 'approve' && duplicates.value.length && !existingPlayerId.value) { error.value = '영문 FULLNAME이 일치하는 기존 선수의 p_id를 선택하세요.'; return }
+  if (!form.value.teamId) { error.value = '목록에서 팀을 선택하세요.'; return }
+  if (!isNumberChange.value && !form.value.no) { error.value = '목록에서 등번호를 선택하세요.'; return }
   busy.value = true; error.value = ''; message.value = ''
   try {
     await request(`/api/v1/player-requests/${active.value.id}/review`, { method: 'POST', headers: { 'Content-Type': 'application/json' },

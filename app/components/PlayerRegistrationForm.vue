@@ -20,8 +20,19 @@ const teamLoading = ref(false)
 const teamWarning = ref('')
 let teamLoadVersion = 0
 const seasonOptions = computed(() => seasons.value.filter(s => !s.leagueIds.length || s.leagueIds.includes(model.value.leagueId) || s.id === model.value.seasonId))
-const numbers = computed(() => [...new Set([...Array.from({ length: 100 }, (_, i) => String(i)), model.value.no].filter(Boolean))])
+const numbers = computed(() => Array.from({ length: 101 }, (_, i) => String(i)))
+const teamOptions = computed(() => eligibleTeams.value.map(team => ({ value: team.id, label: team.label, search: team.id })))
+const numberOptions = computed(() => numbers.value.map(no => ({ value: no, label: no })))
+const heightOptions = [{ value: '', label: '미확인' }, ...Array.from({ length: 101 }, (_, i) => ({ value: String(i + 150), label: `${i + 150} cm` }))]
+const heightValue = computed({
+  get: () => model.value.height === null ? '' : String(model.value.height),
+  set: value => { model.value.height = value ? Number(value) : null },
+})
 const seasonLabel = (id: string) => `${id.slice(0, 4)}/${id.slice(6)}`
+
+function normalizeEnglishShortName() {
+  model.value.nameEn = model.value.nameEn.trim().replace(/^([A-Za-z])\.\s*(?=\S)/, '$1. ')
+}
 
 async function loadTeams() {
   if (loading.value) return
@@ -78,19 +89,19 @@ onMounted(async () => {
     <div class="fields">
       <label>리그 *<select v-model="model.leagueId" required :disabled="!!model.matchId"><option value="" disabled>리그 선택</option><option v-for="l in visibleLeagues" :key="l.id" :value="l.id">{{ l.label }}</option></select></label>
       <label>시즌 *<select v-model="model.seasonId" required :disabled="!!model.matchId"><option value="" disabled>시즌 선택</option><option v-for="s in seasonOptions" :key="s.id" :value="s.id">{{ s.label }}</option></select></label>
-      <label>팀 *<select v-model="model.teamId" required :disabled="teamLoading || !!model.matchId"><option value="" disabled>{{ teamLoading ? '팀 불러오는 중...' : '팀 선택' }}</option><option v-for="t in eligibleTeams" :key="t.id" :value="t.id">{{ t.label }}</option></select></label>
+      <label>팀 *<SearchableOptionSelect v-model="model.teamId" :options="teamOptions" :placeholder="teamLoading ? '팀 불러오는 중...' : '팀명 또는 팀코드 검색'" required :disabled="teamLoading || !!model.matchId" /></label>
       <template v-if="!props.selectionOnly">
       <label>요청 구분 *<select v-model="model.kind" required><option value="" disabled>요청 구분 선택</option><option value="YOUTH">2군 유스 콜업 등록</option><option value="TRANSFER">영입</option><option value="LOAN">임대 영입</option></select></label>
       <label>한글·표시 이름 *<input v-model.trim="model.name" required maxlength="100" placeholder="DB에 표시할 이름"></label>
       <label>영문 전체 이름 *<input v-model.trim="model.nameFull" required maxlength="160" placeholder="확인한 영문 전체 이름"></label>
-      <label>영문 약칭<input v-model.trim="model.nameEn" maxlength="100" placeholder="예: J. Cruz"></label>
-      <label>생년월일 *<input v-model="model.birth" type="date" required :max="model.fromDate || undefined"></label>
+      <label>영문 약칭<input v-model="model.nameEn" maxlength="100" placeholder="예: J. Cruz" @blur="normalizeEnglishShortName"></label>
+      <label>생년월일 *<FourDigitDateInput v-model="model.birth" required :max="model.fromDate || undefined" /></label>
       <label>국적 *<FifaAssociationSelect v-model="model.nation" :disabled="props.disabled" /></label>
-      <label>등번호 *<select v-model="model.no" required><option value="" disabled>등번호 선택</option><option v-for="n in numbers" :key="n" :value="n">{{ n }}</option></select></label>
+      <label>등번호 *<SearchableOptionSelect v-model="model.no" :options="numberOptions" placeholder="등번호 검색 (0~100)" exact-match required /></label>
       <label>포지션 *<select v-model="model.pos"><option value="GK">GK · 골키퍼</option><option value="DF">DF · 수비수</option><option value="MF">MF · 미드필더</option><option value="FW">FW · 공격수</option></select></label>
-      <label>명단 적용 시작일<input v-model="model.fromDate" type="date"></label>
+      <label>명단 적용 시작일<FourDigitDateInput v-model="model.fromDate" /></label>
       <label>주발<select v-model="model.foot"><option value="">미확인</option><option value="L">왼발</option><option value="R">오른발</option><option value="B">양발</option></select></label>
-      <label>키<select v-model="model.height"><option :value="null">미확인</option><option v-for="h in 151" :key="h" :value="h + 99">{{ h + 99 }} cm</option></select></label>
+      <label>키<SearchableOptionSelect v-model="heightValue" :options="heightOptions" placeholder="키 검색 (150~250 cm)" /></label>
       <label class="wide">참고 링크<input v-model.trim="model.sourceUrl" type="url" maxlength="2000" placeholder="직접 확인한 선수 정보 페이지 주소"></label>
       <label class="wide">추가 설명<textarea v-model.trim="model.note" rows="2" maxlength="2000" placeholder="확인이 필요한 내용이 있으면 적어주세요." /></label>
       </template>

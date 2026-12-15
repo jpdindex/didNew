@@ -131,6 +131,8 @@ test('mixed request list keeps legacy registration readable and approves number 
 test('FULLNAME lookup sends optional p_id and approval requires the confirmed candidate p_id', async () => {
   const { state, requests } = requestPage({ players: [{ id: '0000000042', nameFull: 'Full Name', birth: '1990.01.01' }] })
   state.open({ id: 'R', status: 'pending', version: 1, payload: { name: 'Display', nameFull: 'Full Name' } })
+  state.form.value.teamId = 'T'
+  state.form.value.no = '10'
   state.duplicatePlayerId.value = '42'
   await settle()
   await state.checkDuplicates()
