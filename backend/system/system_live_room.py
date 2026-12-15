@@ -407,6 +407,11 @@ def _execute_in_store(data, store, gm_id, side, kind, request, user_id, batch_ve
     receipt_ref = root.collection('commands').document(command_id)
     receipt = receipt_ref.get().to_dict()
     current = root.get().to_dict() or {}
+    # Existing commands already read/lock this root. The atomic deletion fence
+    # therefore adds no reads to normal ACT batches. Only a missing root needs
+    # the persistent tombstone lookup (offline replay after physical cleanup).
+    if current.get('matchDeleted') or (not current and store.collection('matchDeletions').document(gm_id).get().exists):
+        raise BackendError('경기가 삭제되었습니다.', status_code=410, code='match_deleted')
     if receipt:
         if receipt['uid'] != user_id or receipt['digest'] != digest:
             raise BackendError('Command ID was reused with different input', status_code=409, code='command_id_reused')
@@ -625,6 +630,7 @@ def update_presence(data, gm_id, side, uid, session_id, connected):
 
     @firestore.transactional
     def update(transaction):
+        data.ensure_match_not_deleted(gm_id, transaction=transaction)
         # Only this connection's lease needs an atomic ownership check. Reading
         # the match root inside this transaction also locks ordinary input saves.
         previous = reference.get(transaction=transaction, retry=None, timeout=3).to_dict() or {}
@@ -642,6 +648,7 @@ def update_presence(data, gm_id, side, uid, session_id, connected):
                                 retry=None, timeout=3)
             draft = snapshot.to_dict() or {}
             if uid not in (draft.get('participants') or {}):
+                data.ensure_match_not_deleted(gm_id)
                 context.update(draftExists=snapshot.exists, **draft_context(draft, uid))
                 raise BackendError('Join the Draft first', status_code=403, code='participant_required')
             # The SDK retries commit aborts only; read-time aborts need a fresh
@@ -723,6 +730,7 @@ def finalize_command(data, gm_id, side, request, uid, promote):
 
     @firestore.transactional
     def claim(transaction):
+        data.ensure_match_not_deleted(gm_id, transaction=transaction)
         receipt = receipt_ref.get(transaction=transaction).to_dict() or {}
         draft = root.get(transaction=transaction).to_dict() or {}
         if receipt:
@@ -757,6 +765,7 @@ def finalize_command(data, gm_id, side, request, uid, promote):
 
         @firestore.transactional
         def finish(transaction):
+            data.ensure_match_not_deleted(gm_id, transaction=transaction)
             current = root.get(transaction=transaction).to_dict() or {}
             if current.get('liveClosing') != request.commandId:
                 raise BackendError('Final update ownership changed', status_code=409, code='room_changed')
@@ -769,7 +778,10 @@ def finalize_command(data, gm_id, side, request, uid, promote):
             return confirmed
         return finish(data.db.transaction())
     except Exception:
-        receipt_ref.set({'leaseUntil': utc_now()}, merge=True)
+        if data.db.collection('matchDeletions').document(gm_id).get().exists:
+            data.cleanup_deleted_match(gm_id)
+        else:
+            receipt_ref.set({'leaseUntil': utc_now()}, merge=True)
         raise
 
 
@@ -788,6 +800,7 @@ def restore_command(data, gm_id, side, request, uid, *, admission=None):
 
     @firestore.transactional
     def claim(transaction):
+        data.ensure_match_not_deleted(gm_id, transaction=transaction)
         receipt = receipt_ref.get(transaction=transaction).to_dict() or {}
         draft = root.get(transaction=transaction).to_dict() or {}
         if receipt:
@@ -829,6 +842,7 @@ def restore_command(data, gm_id, side, request, uid, *, admission=None):
 
         @firestore.transactional
         def finish(transaction):
+            data.ensure_match_not_deleted(gm_id, transaction=transaction)
             draft = root.get(transaction=transaction).to_dict() or {}
             if draft.get('liveRestoring') != request.commandId:
                 raise BackendError('RAW restoration ownership changed', status_code=409, code='room_changed')
@@ -839,5 +853,8 @@ def restore_command(data, gm_id, side, request, uid, *, admission=None):
             return receipt
         return finish(data.db.transaction())
     except Exception:
-        receipt_ref.set({'leaseUntil': utc_now()}, merge=True)
+        if data.db.collection('matchDeletions').document(gm_id).get().exists:
+            data.cleanup_deleted_match(gm_id)
+        else:
+            receipt_ref.set({'leaseUntil': utc_now()}, merge=True)
         raise

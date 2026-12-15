@@ -25,6 +25,11 @@ class MemoryDB:
     def batch(self):
         return MemoryBatch(self)
 
+    def recursive_delete(self, reference):
+        for path in list(self.documents):
+            if path == reference.path or path.startswith(reference.path + '/'):
+                del self.documents[path]
+
 
 class MemoryBatch:
     def __init__(self, db):
@@ -129,6 +134,85 @@ def test_live_ack_does_not_wait_for_derived_summary(data, monkeypatch):
     receipt = live.execute_command(data, 'm', 'H', 'draft', command('start', scope='state'), 'p', defer_summary=True)
     assert receipt['savedRevision'] == 1
     assert scheduled == [(data, 'm', 'H')]
+
+
+def test_manager_deletion_fences_live_input_then_recursively_deletes_both_sides(data):
+    data.db.documents.update({
+        'matches/m': {'date': '2026.12.15'},
+        'matches/m/recordings/H/records/raw': {'id': 'raw'},
+        'matches/m/inputSnapshots/squads': {'players': []},
+        'matches/m/inputSummaries/current': {'gmId': 'm'},
+        'inputDrafts/m_A': {'participants': {'other': {'role': 'primary'}}},
+        'inputDrafts/m_H/records/r': record(),
+        'inputDrafts/m_A/commands/old': {'commandId': 'old'},
+        'matches/keep': {'date': '2026.12.15'},
+        'inputDrafts/keep_H': {'keep': True},
+    })
+    notified = []
+    def notify():
+        # No analyst response is consulted. Notification happens after the
+        # durable fence, before physical cleanup of RAW and Draft trees.
+        assert 'matches/m/recordings/H/records/raw' in data.db.documents
+        assert data.db.documents['inputDrafts/m_H']['matchDeleted']
+        for side, uid in [('H', 'p'), ('A', 'other')]:
+            with pytest.raises(BackendError) as caught:
+                live.execute_command(data, 'm', side, 'draft', command('late', [record()], scope='records'), uid)
+            assert caught.value.code == 'match_deleted'
+        notified.append(True)
+    data.delete_schedule_match('m', notify=notify)
+    assert notified == [True]
+    assert set(data.db.documents) == {'matchDeletions/m', 'matches/keep', 'inputDrafts/keep_H'}
+    # Offline replay and an idempotent deletion retry cannot recreate anything.
+    with pytest.raises(BackendError) as caught:
+        live.execute_command(data, 'm', 'H', 'draft', command('offline', [record()], scope='records'), 'p')
+    assert caught.value.code == 'match_deleted'
+    data.delete_schedule_match('m')
+    assert set(data.db.documents) == {'matchDeletions/m', 'matches/keep', 'inputDrafts/keep_H'}
+
+
+def test_deletion_rejects_cached_match_lookup_join_and_presence(data):
+    data.db.documents['matchDeletions/m'] = {'deletedAt': live.utc_now()}
+    for action in [lambda: data.get_match('m'),
+                   lambda: data.join_input_draft_participant('m', 'H', user_id='p', role='primary'),
+                   lambda: live.update_presence(data, 'm', 'H', 'p', 'late', True)]:
+        with pytest.raises(BackendError) as caught:
+            action()
+        assert caught.value.code == 'match_deleted'
+    assert 'inputDrafts/m_H/presence/late' not in data.db.documents
+
+
+def test_final_update_already_running_cannot_leave_raw_after_match_deletion(data):
+    data.db.documents['matches/m'] = {'date': '2026.12.15'}
+    def promote(draft):
+        data.delete_schedule_match('m')
+        # Simulate a different worker completing an already-started RAW batch.
+        data.db.documents['matches/m/recordings/H/records/late'] = record()
+        return {'status': 'ok'}
+    with pytest.raises(BackendError) as caught:
+        live.finalize_command(data, 'm', 'H', FinalizeCommandRequest(commandId='final', baseRevision=0, roomEpoch=0), 'p', promote)
+    assert caught.value.code == 'match_deleted'
+    assert set(data.db.documents) == {'matchDeletions/m'}
+
+
+def test_deletion_cleanup_does_not_depend_on_socket_notification_success(data):
+    data.db.documents['matches/m'] = {'date': '2026.12.15'}
+    def failed_notification():
+        raise RuntimeError('socket already closed')
+    data.delete_schedule_match('m', notify=failed_notification)
+    assert set(data.db.documents) == {'matchDeletions/m'}
+
+
+def test_raw_restore_already_running_cannot_recreate_a_deleted_draft(data):
+    data.db.documents['matches/m'] = {'date': '2026.12.15'}
+    data.db.documents['inputDrafts/m_H'].update(liveClosed=True, payload=None)
+    def restore(*args, **kwargs):
+        data.delete_schedule_match('m')
+        data.db.documents['inputDrafts/m_H/records/late'] = record()
+    data.restore_input_draft_from_raw = restore
+    with pytest.raises(BackendError) as caught:
+        live.restore_command(data, 'm', 'H', FinalizeCommandRequest(commandId='restore', baseRevision=0, roomEpoch=0), 'p')
+    assert caught.value.code == 'match_deleted'
+    assert set(data.db.documents) == {'matchDeletions/m'}
 
 
 def test_primary_and_assistant_interleaved_acts_merge_with_stale_independent_bases(data):
@@ -297,7 +381,7 @@ def test_room_state_is_json_safe_for_the_live_socket(data):
     assert room['participants']['p']['role'] == 'primary'
 
 
-def test_presence_reads_two_documents_without_locking_or_writing_match(data, monkeypatch):
+def test_presence_checks_deletion_without_locking_or_writing_match(data, monkeypatch):
     reads, writes = [], []
     before = deepcopy(data.db.documents['inputDrafts/m_H'])
     get, set_values = MemoryReference.get, MemoryTransaction.set
@@ -312,7 +396,7 @@ def test_presence_reads_two_documents_without_locking_or_writing_match(data, mon
     for connected in (True, True, False):
         reads.clear()
         live.update_presence(data, 'm', 'H', 'p', 'tab', connected)
-        assert [path for path, _ in reads] == ['inputDrafts/m_H', 'inputDrafts/m_H/presence/tab']
+        assert [path for path, _ in reads] == ['inputDrafts/m_H', 'matchDeletions/m', 'inputDrafts/m_H/presence/tab']
         assert 'transaction' not in reads[0][1]
         assert reads[0][1]['field_paths'] == ['participants', 'primaryUid', 'revision', 'roomEpoch', 'liveClosed']
         assert reads[1][1]['transaction'] is not None
@@ -360,7 +444,7 @@ def test_presence_transient_retry_budget_is_bounded(data, monkeypatch):
     with pytest.raises(BackendError) as caught:
         live.update_presence(data, 'm', 'H', 'p', 'tab', True)
     assert caught.value.code == 'presence_busy' and caught.value.status_code == 503
-    assert len(reads) == 6 and sleeps == [0.05, 0.1]
+    assert len(reads) == 9 and sleeps == [0.05, 0.1]
     assert 'inputDrafts/m_H/presence/tab' not in data.db.documents
 
 

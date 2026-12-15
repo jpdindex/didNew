@@ -340,6 +340,7 @@ class JpdDidData:
         self.db = get_firestore_client()
 
     def get_match(self, gm_id: str) -> MatchDoc:
+        self.ensure_match_not_deleted(gm_id)
         now = monotonic()
         with self._match_cache_lock:
             cached = self._match_cache.get(gm_id)
@@ -634,12 +635,14 @@ class JpdDidData:
             write_batch.set(self._input_summary_reference(gm_id), values)
         else:
             self._input_summary_reference(gm_id).set(values, retry=None, timeout=20)
+            self.ensure_match_not_deleted(gm_id, cleanup=True)
         return values
 
     def create_schedule_matches(self, matches: dict[str, MatchDoc]) -> None:
         """Publish only explicitly submitted fixtures and their read models atomically."""
         batch = self.db.batch()
         for gm_id, match in matches.items():
+            self.ensure_match_not_deleted(gm_id)
             reference = self.db.collection("matches").document(gm_id)
             if reference.get(retry=None, timeout=10).exists:
                 raise BackendError(f"이미 등록된 gm_id입니다: {gm_id}", status_code=409, code="match_exists")
@@ -651,37 +654,53 @@ class JpdDidData:
             batch.commit(retry=None, timeout=60)
         except AlreadyExists as exc:
             raise BackendError("이미 등록된 경기가 있습니다. 목록을 새로고침하세요.", status_code=409, code="match_exists") from exc
+        for gm_id in matches:
+            self.ensure_match_not_deleted(gm_id, cleanup=True)
         with self._match_cache_lock:
             for gm_id in matches:
                 self._match_cache.pop(gm_id, None)
 
-    def delete_schedule_match(self, gm_id: str) -> None:
-        """Delete a fixture together with its temporary input Drafts.
+    def ensure_match_not_deleted(self, gm_id: str, *, transaction=None, cleanup=False) -> None:
+        # This small tombstone outlives the removed trees. Offline commands and
+        # cached fixture identities must never recreate a deleted match.
+        reference = self.db.collection('matchDeletions').document(gm_id)
+        if reference.get(transaction=transaction, retry=None, timeout=10).exists:
+            if cleanup:
+                self.cleanup_deleted_match(gm_id)
+            raise BackendError('경기가 삭제되었습니다.', status_code=410, code='match_deleted')
 
-        Drafts only serve input for an existing fixture; without the match they
-        can never be entered again. Firestore keeps subcollections of a deleted
-        document, so each Draft is deleted recursively (records, cards, ...).
-        """
-        match_ref = self.db.collection("matches").document(gm_id)
-        if not match_ref.get(retry=None, timeout=10).exists:
-            raise BackendError("경기가 이미 삭제되었습니다. 새로고침하세요.", status_code=404, code="match_not_found")
-        draft_refs = [self.db.collection("inputDrafts").document(self._input_draft_id(gm_id, side)) for side in ("H", "A")]
-        for snapshot in self.db.get_all(draft_refs, retry=None, timeout=20):
-            if not snapshot.exists:
-                continue
-            draft = snapshot.to_dict() or {}
-            if draft.get("liveClosed"):
-                continue
-            if self._draft_lifecycle(draft) not in {"ready", "final"}:
-                raise BackendError("분석관이 입력 중인 경기는 삭제할 수 없습니다.", status_code=409, code="match_input_live")
-        for reference in draft_refs:
-            self.db.recursive_delete(reference)
-        # The schedule read model belongs to the fixture and would otherwise
-        # keep listing it in collection-group month queries.
-        self._input_summary_reference(gm_id).delete(retry=None, timeout=20)
-        match_ref.delete(retry=None, timeout=20)
+    def cleanup_deleted_match(self, gm_id: str) -> None:
+        for side in ('H', 'A'):
+            self.db.recursive_delete(self._input_setup_reference(gm_id, side))
+        self.db.recursive_delete(self.db.collection('matches').document(gm_id))
         with self._match_cache_lock:
             self._match_cache.pop(gm_id, None)
+
+    def delete_schedule_match(self, gm_id: str, *, notify=None) -> None:
+        """Fence writes atomically, notify without an ACK, then remove all trees."""
+        match_ref = self.db.collection("matches").document(gm_id)
+        deletion_ref = self.db.collection('matchDeletions').document(gm_id)
+        draft_refs = [self.db.collection("inputDrafts").document(self._input_draft_id(gm_id, side)) for side in ("H", "A")]
+
+        @firestore.transactional
+        def fence(transaction):
+            match = match_ref.get(transaction=transaction, retry=None, timeout=10)
+            deleted = deletion_ref.get(transaction=transaction, retry=None, timeout=10)
+            if not match.exists and not deleted.exists:
+                raise BackendError('경기가 이미 삭제되었습니다. 새로고침하세요.', status_code=404, code='match_not_found')
+            transaction.set(deletion_ref, {'deletedAt': utc_now()})
+            for reference in draft_refs:
+                transaction.set(reference, {'matchDeleted': True, 'participants': {}, 'primaryUid': None}, merge=True)
+
+        fence(self.db.transaction())
+        if notify:
+            try:
+                notify()
+            except Exception:
+                # Socket fan-out is best effort. The durable fence/watch and
+                # reconnect check still deliver deletion; cleanup must proceed.
+                logger.exception('Match deletion notification failed: %s', gm_id)
+        self.cleanup_deleted_match(gm_id)
 
     def _update_input_summary_side(self, gm_id: str, side: Side, *, input_state: dict[str, Any], collaboration: dict[str, Any], score: dict[str, int] | None = None) -> None:
         """Update only one team's schedule fields without rereading either Draft.
@@ -689,6 +708,7 @@ class JpdDidData:
         H and A analysts can save concurrently. Field-path updates prevent one
         side from replacing the other's participant roster.
         """
+        self.ensure_match_not_deleted(gm_id)
         values: dict[str, Any] = {
             f"inputStatus.{side}": input_state,
             f"collaboration.{side}": collaboration,
@@ -1703,6 +1723,7 @@ class JpdDidData:
             write_batch.set(reference, values)
         else:
             reference.set(values, retry=None, timeout=30)
+            self.ensure_match_not_deleted(gm_id, cleanup=True)
         return squads
 
     def _read_legacy_snapshot_lineup(
@@ -1952,6 +1973,7 @@ class JpdDidData:
         if not getattr(self.db, 'live_transaction', False):
             from backend.system.system_live_room import read_snapshot
             return read_snapshot(self, gm_id, side, include_setup=include_setup, include_cards=include_cards)
+        self.ensure_match_not_deleted(gm_id)
         reference = self.db.collection("inputDrafts").document(self._input_draft_id(gm_id, side))
         snapshot = reference.get(retry=None, timeout=10)
         if not snapshot.exists:
@@ -2285,6 +2307,7 @@ class JpdDidData:
 
         @firestore.transactional
         def claim(transaction):
+            self.ensure_match_not_deleted(gm_id, transaction=transaction)
             current = reference.get(transaction=transaction, retry=None, timeout=10).to_dict() or {}
             updates = self.resolve_input_draft_participant(
                 gm_id, side, current, user_id=user_id, role=role, display_name=display_name,

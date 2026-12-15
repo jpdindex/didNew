@@ -1489,6 +1489,85 @@ function collaborationEnvironment(queued = [], snapshotReader) {
   return { game, initial, collaboration, handlers, commands, recoveryTimers, intervals, socketState, advance: ms => { now += ms }, receive: event => receive(event), receiveRoom: event => receiveRoom(event) }
 }
 
+for (const source of ['socket', 'socket-error', 'outbox', 'snapshot']) test(`match deletion from ${source} closes input once and stops recovery`, async () => {
+  const env = collaborationEnvironment([], async () => { throw Object.assign(new Error('경기가 삭제되었습니다.'), { status: 410, code: 'match_deleted' }) })
+  let closed = 0
+  const handlers = { ...env.handlers, matchDeleted: () => { closed++ } }
+  await env.collaboration.start(env.game, handlers, env.initial); await settle()
+  env.receive({ type: 'deleted', gmId: 'another-match', side: 'H' })
+  assert.equal(closed, 0)
+  if (source === 'socket') env.receive({ type: 'deleted', gmId: 'm', side: 'H' })
+  else if (source === 'socket-error') env.receive({ type: 'error', code: 'match_deleted' })
+  else if (source === 'outbox') env.receiveRoom({ matchDeleted: true })
+  else env.receive({ type: 'resync' })
+  await settle()
+  assert.equal(closed, 1)
+  assert.equal(env.socketState.closes, 1)
+  assert.equal(env.recoveryTimers.length, 0)
+  assert.equal(env.intervals.length, 0)
+  env.receive({ type: 'deleted', gmId: 'm', side: 'H' })
+  assert.equal(closed, 1)
+})
+
+test('deleted-match offline commands are discarded for both sides without affecting another match', async () => {
+  let requests = 0
+  const env = environment(async (url, options = {}) => {
+    if (!options.method) return { status: 'ok', revision: 0, roomEpoch: 0 }
+    requests++
+    if (url.includes('/gone/')) throw Object.assign(new Error('deleted'), { status: 410, code: 'match_deleted' })
+    throw new Error('offline')
+  })
+  for (const match of ['keep', 'gone']) for (const side of ['H', 'A']) await env.room.observe(match, side, 0)
+  const body = { syncScope: 'records', payload: { records: [{ id: 'r' }] }, clientState: {} }
+  assert.equal(await env.room.submit('keep', 'H', 'draft', body), false)
+  assert.equal(await env.room.submit('gone', 'H', 'draft', body), false)
+  assert.equal((await env.room.pending('gone', 'H')).length, 0)
+  assert.equal((await env.room.pending('gone', 'A')).length, 0)
+  assert.equal((await env.room.pending('keep', 'H')).length, 1)
+  const before = requests
+  assert.equal(await env.room.submit('gone', 'A', 'draft', body), false)
+  assert.equal(requests, before)
+})
+
+test('deletion discards a queued edit while a previous save is still in flight', async () => {
+  const held = deferred()
+  const env = environment(async (url, options = {}) => {
+    if (!options.method) return { status: 'ok', revision: 0, roomEpoch: 0 }
+    await held.promise
+    const command = JSON.parse(options.body)
+    return { commandId: command.commandId, savedRevision: 1 }
+  })
+  await env.room.observe('m', 'H', 0)
+  const body = { syncScope: 'records', payload: { records: [{ id: 'r' }] }, clientState: {} }
+  const first = env.room.submit('m', 'H', 'draft', body)
+  await settle()
+  const second = env.room.submit('m', 'H', 'draft', body)
+  await settle()
+  await env.room.discardMatch('m')
+  held.resolve()
+  await Promise.all([first, second])
+  assert.equal((await env.room.pending('m', 'H')).length, 0)
+  assert.equal(await env.room.submit('m', 'H', 'draft', body), false)
+})
+
+test('deleted input exits directly to the schedule with a notice and cancels local saves', () => {
+  const source = fs.readFileSync(path.resolve(__dirname, '../pages/DidInput.vue'), 'utf8')
+  const fn = source.match(/function exitDeletedMatch\([\s\S]*?\n}/)[0]
+  const cancelled = [], routes = []
+  let reset = 0, stopped = 0
+  const context = vm.createContext({ disposed: false, leavingToLobby: false, timer: 'clock', draftSaveTimer: 'save', pickSubmitTimer: 'pick',
+    dirtyRecordIds: new Set(['r']), clearedRecordPlayerIds: new Set(['r']), closeConfirm() {},
+    clearInterval: id => cancelled.push(id), clearTimeout: id => cancelled.push(id),
+    stopCollaboration: () => stopped++, resetMatchState: () => reset++, returnTo: route => routes.push(route) })
+  vm.runInContext(fn, context)
+  context.exitDeletedMatch(); context.exitDeletedMatch()
+  assert.deepEqual(cancelled, ['clock', 'save', 'pick'])
+  assert.equal(reset, 1); assert.equal(stopped, 1)
+  assert.equal(routes[0].path, '/schedule')
+  assert.equal(routes[0].query.notice, 'match-deleted')
+  assert.equal(context.leavingToLobby, true)
+})
+
 for (const repeatResync of [false, true]) for (const action of ['act', 'player', 'delete']) test(`recovery overtaken by a live ACT still restores a missed ${action} without re-entry (repeat resync: ${repeatResync})`, async () => {
   const held = deferred()
   let reads = 0, recovered

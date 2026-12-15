@@ -4,6 +4,7 @@ import { signOut } from 'firebase/auth'
 import { doc, getDoc } from 'firebase/firestore'
 
 const { $auth, $db } = useNuxtApp()
+const matchDeletedNotice = useRoute().query.notice === 'match-deleted'
 
 async function logout() {
   await signOut($auth)
@@ -620,6 +621,7 @@ function onCancel() {
     <div class="bg" />
 
     <div class="frame">
+      <p v-if="matchDeletedNotice" class="deletionNotice" role="status">관리자가 경기를 삭제했습니다. 경기 입력이 종료되었습니다.</p>
       <div class="topBar">
         <div class="title">경기일자와 경기를 선택해주세요</div>
         <div class="topRight">
@@ -813,6 +815,7 @@ function onCancel() {
 </template>
 
 <style scoped>
+.deletionNotice { margin: 0 0 16px; padding: 14px 18px; border: 1px solid #d9ad55; border-radius: 8px; background: #372e20; color: #ffe1a3; }
 .page { box-sizing: border-box; width: 1280px; height: 800px; margin: 0 auto; display: grid; place-items: center; position: relative; overflow: hidden; background: #303134; }
 .bg {
   position: absolute; inset: 0;

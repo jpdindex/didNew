@@ -397,6 +397,7 @@ onMounted(async () => {
   // transient recovery failure used to overwrite the active Draft's clock and
   // lifecycle with defaults.
   await startCollaboration(game.value, {
+    matchDeleted: exitDeletedMatch,
     resetPending: () => {
       dirtyRecordIds.clear()
       clearedRecordPlayerIds.clear()
@@ -2933,6 +2934,21 @@ const returnTo = useReturnNavigation()
 // 앱 안의 버튼/종료 흐름으로 나가는 중인지. 아니면(태블릿 뒤로가기) 아래 가드가 이동을 막고
 // "대기방으로 나가기"와 같은 확인 절차를 거치게 한다.
 let leavingToLobby = false
+function exitDeletedMatch() {
+  if (disposed) return
+  disposed = true
+  leavingToLobby = true
+  stopCollaboration()
+  if (timer) clearInterval(timer)
+  timer = undefined
+  if (draftSaveTimer) clearTimeout(draftSaveTimer)
+  if (pickSubmitTimer) clearTimeout(pickSubmitTimer)
+  dirtyRecordIds.clear()
+  clearedRecordPlayerIds.clear()
+  closeConfirm(false)
+  resetMatchState()
+  void returnTo({ path: '/schedule', query: { notice: 'match-deleted' } })
+}
 onBeforeRouteLeave(() => {
   if (leavingToLobby) return true
   if (confirmDialog.value) {

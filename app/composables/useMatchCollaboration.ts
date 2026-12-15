@@ -369,6 +369,7 @@ export function useMatchCollaboration() {
     applySetup?: (setup: NonNullable<DraftResponse['inputSetup']>) => void
     snapshotReady?: () => void
     resetPending?: () => void
+    matchDeleted?: () => void
     readOnly?: boolean
   }, initial?: DraftResponse | null) {
     stop()
@@ -377,6 +378,12 @@ export function useMatchCollaboration() {
     await $authReady
     if (current !== session || !$auth.currentUser || !game.matchId) return false
     stopped = false
+    const matchDeleted = () => {
+      if (stopped || current !== session) return
+      stop()
+      void liveRoom.discardMatch?.(gmId).catch(() => undefined)
+      handlers.matchDeleted?.()
+    }
     // Viewing a lobby uses its compact bootstrap and version checks, never a
     // full Draft read, a missing-RAW probe, or an outbox subscription.
     if (handlers.readOnly) return true
@@ -640,6 +647,7 @@ export function useMatchCollaboration() {
         if (response.status === 'ok' && response.revision < latestRevision) recoveryRequested = true
         applyDraftResponse(response)
       } catch (error: any) {
+        if (error?.code === 'match_deleted') { matchDeleted(); return }
         if (stopped || current !== session || error?.status === 403) {
           recoveryRequested = false
           return
@@ -661,7 +669,8 @@ export function useMatchCollaboration() {
     const connectSocket = async () => {
       try {
         const socket = await openSocket<{
-        type: 'draft' | 'state' | 'cards' | 'setup' | 'mutation' | 'error' | 'pong' | 'room' | 'closed' | 'resync'
+        type: 'draft' | 'state' | 'cards' | 'setup' | 'mutation' | 'error' | 'pong' | 'room' | 'closed' | 'resync' | 'deleted'
+        code?: string
         room?: { participants: Record<string, { role?: ParticipantRole; name?: string; online?: boolean }>; primaryUid?: string }
         gmId?: string
         side?: 'H' | 'A'
@@ -683,6 +692,10 @@ export function useMatchCollaboration() {
         revision?: number
         }>(`/api/v1/match-input/drafts/${encodeURIComponent(gmId)}/${side}/live`, (message) => {
         if (stopped || current !== session) return
+        if ((message.type === 'deleted' && message.gmId === gmId && message.side === side) || message.code === 'match_deleted') {
+          matchDeleted()
+          return
+        }
         lastSocketActivityAt = Date.now()
         if (socketBridge?.receive(message)) return
         if (message.type === 'pong') return
@@ -776,6 +789,7 @@ export function useMatchCollaboration() {
           // The subscription reports a gap when recovery needs a full read.
         } else socket.close()
       } catch (error: any) {
+        if (error?.code === 'match_deleted') { matchDeleted(); return }
         if (stopped || current !== session) return
         if (roomStatus.value) roomStatus.value.connection = 'offline'
         followParticipants(2)
@@ -791,6 +805,7 @@ export function useMatchCollaboration() {
     if (initial) applyDraftResponse(initial)
     const attached = await liveRoom.attach(gmId, side, (response) => {
       if (stopped || current !== session) return
+      if (response.matchDeleted) { matchDeleted(); return }
       for (const id of response.discardedRecordIds || []) {
         pendingRecordFingerprints.delete(id); recordCommands.delete(id)
       }

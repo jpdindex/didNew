@@ -323,6 +323,10 @@ def test_live_socket_relays_root_delta_and_requests_resync_for_a_gap(monkeypatch
                      'events': [{**event, 'revision': 9}, {**event, 'revision': 10}]}
             root.emit({'revision': 10, 'roomEpoch': 0, 'participants': {}, 'lastEvent': batch})
             assert (await receive('mutation'))['event'] == batch
+            # Another worker may perform the deletion: the durable root fence
+            # must notify this socket without relying on local fan-out.
+            root.emit({'matchDeleted': True, 'participants': {}})
+            assert (await receive('deleted'))['gmId'] == 'm'
         finally:
             await socket.incoming.put(None)
             await asyncio.wait_for(task, timeout=2)
@@ -336,6 +340,20 @@ def _new_schedule_fixture(serial=1):
         "leagueId": "EPL", "seasonId": "20262027", "round": 1,
         "stadiumId": "stadium", "homeTeamId": "home", "awayTeamId": "away",
     }
+
+
+def test_schedule_deletion_notifies_both_teams_before_recursive_cleanup(monkeypatch):
+    events = []
+    class Data:
+        def delete_schedule_match(self, gm_id, *, notify):
+            events.append(('fence', gm_id))
+            notify()
+            events.append(('cleanup', gm_id))
+    monkeypatch.setattr(api_match_input, 'JpdDidData', Data)
+    monkeypatch.setattr(api_match_input.draft_sockets, 'publish',
+                        lambda gm_id, side, message: events.append((side, message['type'])))
+    assert api_match_input.delete_schedule_match('m') == {'status': 'ok', 'gmId': 'm'}
+    assert events == [('fence', 'm'), ('H', 'deleted'), ('A', 'deleted'), ('cleanup', 'm')]
 
 
 class _ScheduleStore:

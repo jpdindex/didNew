@@ -17,6 +17,7 @@ interface RoomStatus {
 interface Room {
   status: RoomStatus
   running: boolean
+  deleted?: boolean
   enqueue: Promise<unknown>
   timer?: ReturnType<typeof setTimeout>
   read: () => Promise<any>
@@ -216,7 +217,7 @@ export function useLiveRoom() {
   }
 
   async function pump(key: string, room: Room) {
-    if (room.running) return
+    if (room.running || room.deleted) return
     room.running = true
     if (room.timer) clearTimeout(room.timer)
     room.timer = undefined
@@ -279,6 +280,7 @@ export function useLiveRoom() {
       }
       while (true) {
         await room.enqueue
+        if (room.deleted) break
         commands = await store.list(key)
         // Only rewrite commands that have never been sent. Attempted requests
         // keep their original digest/ID and finish before the queued deletion.
@@ -491,6 +493,10 @@ export function useLiveRoom() {
     } catch (error: any) {
       const commands = await store.list(key)
       const code = error?.code
+      if (code === 'match_deleted' && commands[0]) {
+        await discardMatch(commands[0].gmId)
+        return
+      }
       const failed = commands.find(item => item.commandId === activeCommand?.commandId)
       const finalize = failed?.kind === 'finalize'
       const status = error?.status
@@ -545,6 +551,7 @@ export function useLiveRoom() {
       resumeFinalize?: Pick<LiveCommand, 'commandId' | 'request'> } = {}) {
     const localEditedAt = Date.now()
     const { room, key, uid } = await roomFor(gmId, side)
+    if (room.deleted) return false
     // 점수만 바꾸는 상태 전송(수정 화면): 서버는 scoreOnly 명령에서 시계·반 상태를 무시하고
     // homeScore/awayScore 만 합친다. 이 경우엔 보조 분석관·매니저도 보낼 수 있다.
     if (options.scoreOnly) body = { ...body, scoreOnly: true }
@@ -562,6 +569,7 @@ export function useLiveRoom() {
       for (const [target, value] of commandInputs(command)) room.pendingInputs.set(target, { commandId, value: JSON.parse(JSON.stringify(value)) })
     }
     const added = room.enqueue.then(async () => {
+      if (room.deleted) return
       // A timed-out lifecycle request may still own the server lease.
       if (kind === 'restore' || kind === 'finalize') {
         const existing = (await store.list(key)).find(item => item.kind === kind)
@@ -603,6 +611,7 @@ export function useLiveRoom() {
     if (options.onConfirmed) room.listeners.add(confirmed)
     try {
       if (room.running) await new Promise<void>(resolve => room.idle.add(resolve))
+      if (room.deleted) return false
       if (room.cancelled.delete(commandId)) return false
       if (room.completed.delete(commandId)) return true
       if (kind === 'finalize' && room.status.savedCommandId === commandId) return true
@@ -828,5 +837,26 @@ export function useLiveRoom() {
     return await room.read()
   }
 
-  return { submit, attach, observe, seed, observeDelta, changedRecords, bindSocket, acceptServer, keepLocal, flush, pending, readSnapshot }
+  async function discardMatch(gmId: string) {
+    for (const side of ['H', 'A'] as const) {
+      const { room, key } = await roomFor(gmId, side)
+      const first = !room.deleted
+      room.deleted = true
+      if (room.timer) clearTimeout(room.timer)
+      room.timer = undefined
+      // Serialize with outstanding IndexedDB enqueues so none can reappear
+      // after the deletion notification has cleared this match's outbox.
+      room.enqueue = room.enqueue.catch(() => undefined).then(async () => {
+        for (const command of await store.list(key)) await store.remove(command.order!)
+      })
+      await room.enqueue
+      room.pendingInputs.clear()
+      room.status.pending = 0
+      for (const resolve of room.waiters.values()) resolve(false)
+      room.waiters.clear()
+      if (first) notifyRoom(room, { matchDeleted: true })
+    }
+  }
+
+  return { submit, attach, observe, seed, observeDelta, changedRecords, bindSocket, acceptServer, keepLocal, flush, pending, readSnapshot, discardMatch }
 }

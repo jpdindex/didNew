@@ -526,6 +526,17 @@ async def live_draft_socket(websocket: WebSocket, gm_id: str, side: Side) -> Non
                             pending_document = None
                         if document is not None:
                             subscription['document'] = document
+                            deleted = bool(document.get('matchDeleted'))
+                            if not document:
+                                try:
+                                    await asyncio.to_thread(JpdDidData().ensure_match_not_deleted, gm_id)
+                                except BackendError as exc:
+                                    if exc.code != 'match_deleted':
+                                        raise
+                                    deleted = True
+                            if deleted:
+                                await draft_sockets.send(gm_id, side, websocket, {'type': 'deleted', 'gmId': gm_id, 'side': side})
+                                return
                     except asyncio.TimeoutError:
                         document = None
                     if document is not None and subscription['revision'] is not None:
@@ -984,7 +995,11 @@ def create_schedule_matches(request: ScheduleMatchesCreateRequest) -> dict:
 
 @router.delete("/match-input/schedules/{gm_id}", include_in_schema=False, dependencies=[Depends(manager_user)])
 def delete_schedule_match(gm_id: str) -> dict:
-    JpdDidData().delete_schedule_match(gm_id)
+    def notify():
+        for side in ('H', 'A'):
+            draft_sockets.publish(gm_id, side, {'type': 'deleted', 'gmId': gm_id, 'side': side})
+    with draft_mutations.hold(gm_id, 'H'), draft_mutations.hold(gm_id, 'A'):
+        JpdDidData().delete_schedule_match(gm_id, notify=notify)
     return {"status": "ok", "gmId": gm_id}
 
 

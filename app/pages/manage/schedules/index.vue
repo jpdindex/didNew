@@ -148,7 +148,7 @@ function keydownEditKickoff(event: KeyboardEvent) { handleKickoffSeparatorBacksp
 
 const deletingId = ref<string | null>(null)
 async function deleteMatch(m: MatchRow) {
-  if (!confirm(`gm_id "${m.id}" (${teamLabel(m.homeTeamId)} vs ${teamLabel(m.awayTeamId)})를 삭제하시겠습니까?`)) return
+  if (!confirm(`gm_id "${m.id}" (${teamLabel(m.homeTeamId)} vs ${teamLabel(m.awayTeamId)})를 삭제하시겠습니까?\n입력 중인 분석관의 입력창이 종료되며, 입력 기록을 포함한 모든 경기 데이터가 삭제됩니다.`)) return
   deletingId.value = m.id
   try {
     // 백엔드가 경기 문서와 함께 임시 입력 Draft(inputDrafts/{gmId}_H·_A)까지 지운다.
