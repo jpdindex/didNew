@@ -2778,7 +2778,9 @@ class JpdDidData:
         # have recorderIds only and were never part of this dashboard. A
         # collection-group read without filters needs no extra index.
         recordings = []
-        query = self.db.collection_group("recordings").select(["status", "recorders", "createdAt", "updatedAt", "kpi.DAP"])
+        # 최근 참여 경기를 펼쳤을 때 보여 주는 팀 KPI.
+        detail_kpis = ("TAP", "DAP", "BAP", "SHOT", "DTP")
+        query = self.db.collection_group("recordings").select(["status", "recorders", "createdAt", "updatedAt", *(f"kpi.{key}" for key in detail_kpis)])
         for snapshot in query.stream(retry=None, timeout=45):
             match_ref = snapshot.reference.parent.parent
             document = snapshot.to_dict() or {}
@@ -2862,19 +2864,26 @@ class JpdDidData:
                 "score": {"home": as_int(match_score.get("home")), "away": as_int(match_score.get("away"))},
                 "updatedAt": timestamp_value(document.get("updatedAt")),
                 "participants": participant_rows,
+                # DAP 합계·평균은 주 분석관이 혼자 입력한 팀만 센다. 부 분석관이
+                # 참여한 팀은 누구의 실적인지 나눌 수 없어 주·부 모두에게서 뺀다.
+                "dapCounted": all(participant["role"] == "primary" for participant in participant_rows),
             })
             kpi = document.get("kpi") if isinstance(document.get("kpi"), dict) else {}
-            record_sources.append((reference, gm_id, side, kpi.get("DAP")))
+            record_sources.append((reference, gm_id, side, kpi))
 
-        def read_session_kpis(source) -> tuple[int, int]:
-            reference, gm_id, side, stored_dap = source
+        def read_session_kpis(source) -> tuple[dict[str, int | None], int]:
+            reference, gm_id, side, stored = source
+
+            def pick(values: dict[str, Any]) -> dict[str, int | None]:
+                return {key: int(values[key]) if isinstance(values.get(key), (int, float)) else None for key in detail_kpis}
+
             records = reference.collection("records")
-            if isinstance(stored_dap, (int, float)):
+            if isinstance(stored.get("DAP"), (int, float)):
                 # The final KPI stored on RAW is what the match report shows.
                 # Only final sides reach here, and recordCount matters only for
                 # unfinished ones (lowest-DAP fallback), so skip the per-session
                 # count query: it made the dashboard one round trip per side.
-                return int(stored_dap), 0
+                return pick(stored), 0
             kpi_records = []
             for record_snapshot in records.stream(retry=None, timeout=30):
                 record = record_snapshot.to_dict() or {}
@@ -2893,8 +2902,9 @@ class JpdDidData:
                     is_shot=record.get("isShot"),
                     created_by=str(record.get("createdBy") or ""),
                 ))
-            dap = calculate_kpis(reviewed_records(gm_id, side, kpi_records)).team_kpi["DAP"] if kpi_records else 0
-            return int(dap), len(kpi_records)
+            if not kpi_records:
+                return dict.fromkeys(detail_kpis, 0), 0
+            return pick(calculate_kpis(reviewed_records(gm_id, side, kpi_records)).team_kpi), len(kpi_records)
 
         team_ids = {session[key] for session in sessions for key in ("teamId", "opponentId")}
         participant_ids = {participant["uid"] for session in sessions for participant in session["participants"]}
@@ -2904,8 +2914,9 @@ class JpdDidData:
             with ThreadPoolExecutor(max_workers=8, thread_name_prefix="analyst-dashboard") as executor:
                 teams_future = executor.submit(self.get_documents_by_ids, "teams", team_ids)
                 profiles_future = executor.submit(self.get_documents_by_ids, "recorders", participant_ids)
-                for session, (dap, record_count) in zip(sessions, executor.map(read_session_kpis, record_sources)):
-                    session["dap"] = dap
+                for session, (session_kpi, record_count) in zip(sessions, executor.map(read_session_kpis, record_sources)):
+                    session["dap"] = session_kpi["DAP"] or 0
+                    session["kpi"] = session_kpi
                     session["recordCount"] = record_count
                 teams = teams_future.result()
                 profiles = profiles_future.result()
@@ -2928,14 +2939,16 @@ class JpdDidData:
                     "name": str(profile.get("name") or profile.get("displayName") or participant["name"]),
                     "level": "basic" if profile.get("level") == "basic" else participant["level"],
                     "matchSides": {}, "teamInputs": 0, "primaryCount": 0, "assistantCount": 0,
-                    "dapTotal": 0, "teams": {}, "leagues": {}, "recentInputs": [], "latestAt": None,
+                    "dapTotal": 0, "dapInputs": 0, "teams": {}, "leagues": {}, "recentInputs": [], "latestAt": None,
                 })
                 # 경기 = 한 경기의 홈·원정 양 팀을 모두 입력한 경우만 1경기로 센다.
                 analyst["matchSides"].setdefault(session["gmId"], set()).add(session["side"])
                 analyst["teamInputs"] += 1
                 analyst["primaryCount"] += int(participant["role"] == "primary")
                 analyst["assistantCount"] += int(participant["role"] == "assistant")
-                analyst["dapTotal"] += session["dap"]
+                if session["dapCounted"]:
+                    analyst["dapTotal"] += session["dap"]
+                    analyst["dapInputs"] += 1
                 # 리그별 팀 입력 수 (EPL n경기 · 라리가 n경기)
                 analyst["leagues"][session["leagueId"]] = analyst["leagues"].get(session["leagueId"], 0) + 1
                 analyst["teams"][session["teamId"]] = {
@@ -2943,7 +2956,7 @@ class JpdDidData:
                     "count": analyst["teams"].get(session["teamId"], {}).get("count", 0) + 1,
                 }
                 analyst["recentInputs"].append({
-                    **{key: session[key] for key in ("gmId", "side", "date", "status", "teamName", "opponentName", "leagueId", "round", "score", "dap", "recordCount", "updatedAt")},
+                    **{key: session[key] for key in ("gmId", "side", "date", "status", "teamName", "opponentName", "leagueId", "round", "score", "dap", "dapCounted", "kpi", "recordCount", "updatedAt")},
                     "role": participant["role"],
                 })
                 if session["updatedAt"] and (not analyst["latestAt"] or session["updatedAt"] > analyst["latestAt"]):
@@ -2973,7 +2986,7 @@ class JpdDidData:
                 "uid": analyst["uid"], "name": analyst["name"], "level": analyst["level"],
                 "matches": sum(1 for sides in analyst["matchSides"].values() if len(sides) >= 2), "teamInputs": analyst["teamInputs"],
                 "primaryCount": analyst["primaryCount"], "assistantCount": analyst["assistantCount"],
-                "dapTotal": analyst["dapTotal"], "latestAt": analyst["latestAt"],
+                "dapTotal": analyst["dapTotal"], "dapInputs": analyst["dapInputs"], "latestAt": analyst["latestAt"],
                 "teams": sorted(analyst["teams"].values(), key=lambda item: (-item["count"], item["teamName"])),
                 "leagues": [{"id": league_id, "count": count}
                             for league_id, count in sorted(analyst["leagues"].items(), key=lambda item: (-item[1], item[0]))],
@@ -3030,6 +3043,7 @@ class JpdDidData:
                 "matchCount": complete_matches,
                 "partialMatchCount": len(match_sides) - complete_matches,
                 "teamInputCount": len(sessions),
+                # 상단 총 DAP는 부 참여 경기까지 모든 팀 입력을 합친다 (분석관별 합계·평균만 주 단독 기준).
                 "dapTotal": sum(session["dap"] for session in sessions),
                 "scheduledMatchCount": scheduled_matches,
             },

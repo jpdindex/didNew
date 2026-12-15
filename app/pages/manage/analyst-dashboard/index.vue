@@ -15,6 +15,10 @@ type AnalystInput = {
   round: number | null
   score: { home: number; away: number }
   dap: number
+  /** 주 분석관 단독 입력이라 DAP 합계·평균에 들어가는지 */
+  dapCounted?: boolean
+  /** 경기를 펼쳤을 때 보여 주는 팀 KPI */
+  kpi?: Partial<Record<'TAP' | 'DAP' | 'BAP' | 'SHOT' | 'DTP', number | null>>
   recordCount: number
   updatedAt: string | null
   role: 'primary' | 'assistant'
@@ -28,6 +32,8 @@ type Analyst = {
   primaryCount: number
   assistantCount: number
   dapTotal: number
+  /** DAP 평균의 분모: 주 분석관 단독 입력 수 */
+  dapInputs?: number
   latestAt: string | null
   teams: TeamCount[]
   leagues?: { id: string; count: number }[]
@@ -184,8 +190,23 @@ function toggleSort(key: SortKey) {
   }
 }
 
+/** 부 분석관이 참여한 팀은 DAP 합계·평균에서 빠진다 (주 단독 입력만 집계) */
+function dapInputs(analyst: Analyst) {
+  return analyst.dapInputs ?? analyst.teamInputs
+}
+
 function avgDap(analyst: Analyst) {
-  return analyst.teamInputs ? analyst.dapTotal / analyst.teamInputs : 0
+  const count = dapInputs(analyst)
+  return count ? analyst.dapTotal / count : 0
+}
+
+/** 집계 대상 입력이 하나도 없으면 0 대신 '-' */
+function dapTotalText(analyst: Analyst) {
+  return dapInputs(analyst) ? formatNumber(analyst.dapTotal) : '-'
+}
+
+function avgDapText(analyst: Analyst) {
+  return dapInputs(analyst) ? average(analyst.dapTotal, dapInputs(analyst), 0) : '-'
 }
 
 function sortValue(analyst: Analyst, key: SortKey): number | string {
@@ -240,6 +261,28 @@ function isIdle(value: string | null) {
 const showAllTeams = ref(false)
 watch(selectedUid, () => { showAllTeams.value = false })
 
+// 최근 참여 경기: 누르면 바로 아래에 팀 KPI를 펼친다 (한 번에 한 경기만)
+const detailKpis = ['TAP', 'DAP', 'BAP', 'SHOT', 'DTP'] as const
+const openInput = ref<string | null>(null)
+watch(() => selectedAnalyst.value?.uid, () => { openInput.value = null })
+
+function inputKey(input: AnalystInput) {
+  return `${input.gmId}_${input.side}_${input.role}`
+}
+
+async function toggleInput(input: AnalystInput, event: MouseEvent) {
+  const item = (event.currentTarget as HTMLElement).parentElement
+  openInput.value = openInput.value === inputKey(input) ? null : inputKey(input)
+  await nextTick()
+  // 맨 아래 경기를 펼쳐도 상세가 화면 밖에 숨지 않게 한다.
+  if (openInput.value) item?.scrollIntoView({ block: 'nearest' })
+}
+
+function inputKpiText(input: AnalystInput, key: typeof detailKpis[number]) {
+  const value = input.kpi?.[key] ?? (key === 'DAP' ? input.dap : null)
+  return value === null ? '-' : formatNumber(value)
+}
+
 
 type Kpi = { label: string; value: number; unit: string; note: string; total?: number; progress?: number }
 const kpis = computed<Kpi[]>(() => {
@@ -274,8 +317,8 @@ const selectedStats = computed(() => {
   if (!analyst) return []
   return [
     { label: '팀 입력', value: formatNumber(analyst.teamInputs), roles: { primary: analyst.primaryCount, assistant: analyst.assistantCount } },
-    { label: '총 DAP', value: formatNumber(analyst.dapTotal), accent: true },
-    { label: 'DAP 평균', value: average(analyst.dapTotal, analyst.teamInputs, 0) },
+    { label: '총 DAP', value: dapTotalText(analyst), accent: true },
+    { label: 'DAP 평균', value: avgDapText(analyst) },
   ]
 })
 
@@ -498,6 +541,7 @@ onMounted(load)
         <div class="panel tablePanel">
           <div class="panelHeader">
             <h2>분석관<small v-if="appliedLabel" class="appliedTag">{{ appliedLabel }}</small></h2>
+            <p class="dapRule">총 DAP·평균은 단독 입력만 반영</p>
             <span>{{ analysts.length }}명</span>
           </div>
           <div v-if="loading && !data" class="empty">운영 데이터를 집계하고 있습니다.</div>
@@ -537,9 +581,9 @@ onMounted(load)
               <span class="num roles">{{ analyst.primaryCount }}<i>/</i>{{ analyst.assistantCount }}</span>
               <span class="num">{{ analyst.teamInputs }}</span>
               <span class="dap">
-                <b>{{ formatNumber(analyst.dapTotal) }}</b>
+                <b>{{ dapTotalText(analyst) }}</b>
               </span>
-              <span class="num soft">{{ average(analyst.dapTotal, analyst.teamInputs, 0) }}</span>
+              <span class="num soft">{{ avgDapText(analyst) }}</span>
               <span class="lastSeen" :class="{ idle: isIdle(analyst.latestAt) }">{{ relativeDay(analyst.latestAt) }}</span>
             </button>
           </div>
@@ -582,12 +626,12 @@ onMounted(load)
               <div class="dapExtreme high">
                 <span>최고 DAP</span>
                 <b>{{ selectedAnalyst.topDapInput.teamName }} <i>vs</i> <em>{{ selectedAnalyst.topDapInput.opponentName }}</em><small>{{ inputDateRound(selectedAnalyst.topDapInput) }}</small></b>
-                <strong>{{ formatNumber(selectedAnalyst.topDapInput.dap) }}</strong>
+                <strong><small v-if="selectedAnalyst.topDapInput.dapCounted === false" class="collabTag">협업</small>{{ formatNumber(selectedAnalyst.topDapInput.dap) }}</strong>
               </div>
               <div v-if="selectedAnalyst.lowDapInput" class="dapExtreme low">
                 <span>최저 DAP</span>
                 <b>{{ selectedAnalyst.lowDapInput.teamName }} <i>vs</i> <em>{{ selectedAnalyst.lowDapInput.opponentName }}</em><small>{{ inputDateRound(selectedAnalyst.lowDapInput) }}</small></b>
-                <strong>{{ formatNumber(selectedAnalyst.lowDapInput.dap) }}</strong>
+                <strong><small v-if="selectedAnalyst.lowDapInput.dapCounted === false" class="collabTag">협업</small>{{ formatNumber(selectedAnalyst.lowDapInput.dap) }}</strong>
               </div>
             </section>
 
@@ -609,7 +653,8 @@ onMounted(load)
               <div class="detailHeading"><h3>최근 참여 경기</h3><span>{{ selectedAnalyst.recentInputs.length }}건</span></div>
               <p v-if="!selectedAnalyst.recentInputs.length" class="recentEmpty">참여 기록이 없습니다.</p>
               <div class="recentList">
-                <div v-for="input in selectedAnalyst.recentInputs" :key="`${input.gmId}_${input.side}_${input.role}`" class="recentRow">
+                <div v-for="input in selectedAnalyst.recentInputs" :key="inputKey(input)" class="recentItem" :class="{ open: openInput === inputKey(input) }">
+                  <button type="button" class="recentRow" :aria-expanded="openInput === inputKey(input)" @click="toggleInput(input, $event)">
                   <span class="recentDate">{{ inputDateRound(input) }}</span>
                   <span class="recentMatch">
                     <!-- 점수는 담당 팀 쪽을 먼저 적어 팀명 순서와 맞춘다. -->
@@ -617,8 +662,13 @@ onMounted(load)
                   </span>
                   <span class="recentMeta">
                     <em :class="input.role">{{ input.role === 'primary' ? '주' : '부' }}</em>
-                    <b>{{ formatNumber(input.dap) }}</b>
+                    <b :class="{ uncounted: input.dapCounted === false }">{{ formatNumber(input.dap) }}</b>
+                    <svg class="recentCaret" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5 6 7.5 9 4.5" /></svg>
                   </span>
+                  </button>
+                  <dl v-if="openInput === inputKey(input)" class="recentKpis">
+                    <div v-for="key in detailKpis" :key="key"><dt>{{ key }}</dt><dd>{{ inputKpiText(input, key) }}</dd></div>
+                  </dl>
                 </div>
               </div>
             </section>
@@ -743,6 +793,8 @@ onMounted(load)
 .panelHeader h2 { position: relative; margin: 0; font-size: 15px; letter-spacing: .06em; }
 .panelHeader h2::before { content: ''; position: absolute; top: 2px; bottom: 2px; left: -10px; width: 3px; background: var(--cyan); }
 .panelHeader h2 small { margin-left: 6px; color: var(--faint); font-size: 12px; font-weight: 600; }
+/* 협업(부 참여) 경기는 분석관별 DAP 합계·평균에서 빠진다는 안내 */
+.dapRule { margin: 0 12px 0 auto; color: var(--faint); font-size: 11px; font-weight: 600; white-space: nowrap; }
 .panelHeader > span { color: var(--cyan); font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .empty { min-height: 240px; display: grid; place-items: center; color: var(--muted); font-size: 13px; letter-spacing: .04em; }
 
@@ -831,6 +883,8 @@ onMounted(load)
 .dapExtreme em { font-size: 9px; font-style: normal; }
 .dapExtreme small { margin-left: 6px; color: var(--faint); font-size: 11px; font-weight: 600; }
 .dapExtreme strong { font-size: 17px; font-variant-numeric: tabular-nums; }
+/* 부 분석관이 함께 입력해 총 DAP·평균에는 빠진 경기 */
+.dapExtreme .collabTag { margin: 0 8px 0 0; padding: 2px 6px; border-radius: 2px; background: var(--cyanSoft); color: var(--cyan); box-shadow: inset 0 0 0 1px rgba(57,208,245,.45); font-size: 11px; font-weight: 800; vertical-align: 3px; }
 .detailSection { margin-top: 18px; padding: 0 18px; }
 .detailHeading { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
 .detailHeading h3 { margin: 0; color: var(--cyan); font-size: 12px; letter-spacing: .1em; }
@@ -841,8 +895,17 @@ onMounted(load)
 .teamBar { display: block; height: 6px; overflow: hidden; background: repeating-linear-gradient(90deg, rgba(255,194,61,.1) 0 5px, transparent 5px 7px); }
 .teamBar em { display: block; height: 100%; background: repeating-linear-gradient(90deg, var(--gold) 0 5px, transparent 5px 7px); }
 .teamLine b { color: var(--text); text-align: right; font-variant-numeric: tabular-nums; }
-.recentRow { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 10px 0; border-top: 1px solid var(--line); }
-.recentRow:first-child { border-top: 0; }
+.recentRow { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px; width: 100%; min-height: 44px; padding: 10px 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; touch-action: manipulation; }
+.recentRow:active { background: var(--cyanSoft); }
+.recentItem { border-top: 1px solid var(--line); }
+.recentItem:first-child { border-top: 0; }
+.recentCaret { width: 12px; height: 12px; fill: none; stroke: var(--faint); stroke-width: 1.5; }
+.recentItem.open .recentCaret { stroke: var(--cyan); transform: rotate(180deg); }
+.recentKpis { display: grid; grid-template-columns: repeat(5, 1fr); margin: 0 0 12px; padding: 10px 0; border: 1px solid var(--line); background: rgba(57,208,245,.05); }
+.recentKpis div { display: grid; gap: 4px; text-align: center; }
+.recentKpis div + div { border-left: 1px solid var(--line); }
+.recentKpis dt { color: var(--cyan); font-size: 11px; font-weight: 700; letter-spacing: .06em; opacity: .8; }
+.recentKpis dd { margin: 0; font-size: 16px; font-weight: 800; font-variant-numeric: tabular-nums; }
 .recentDate { color: var(--text); font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .recentMatch { display: flex; align-items: center; min-width: 0; }
 .recentMatch b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; }
@@ -857,6 +920,8 @@ onMounted(load)
 .recentMeta em.primary { background: var(--goldSoft); color: var(--gold); box-shadow: inset 0 0 0 1px rgba(255,194,61,.45); }
 .recentMeta em.assistant { background: var(--cyanSoft); color: var(--cyan); box-shadow: inset 0 0 0 1px rgba(57,208,245,.45); }
 .recentMeta b { min-width: 34px; color: var(--text); font-size: 13px; text-align: right; font-variant-numeric: tabular-nums; }
+/* 부 분석관이 참여해 DAP 합계·평균에서 빠진 경기 */
+.recentMeta b.uncounted { color: var(--faint); font-weight: 600; }
 .uid { margin: 14px 0 0; padding: 12px 18px; border-top: 1px solid var(--line); color: var(--faint); font-size: 11px; letter-spacing: .04em; word-break: break-all; }
 .detailEmpty { min-height: 480px; }
 
