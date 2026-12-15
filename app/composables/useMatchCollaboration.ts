@@ -492,7 +492,8 @@ export function useMatchCollaboration() {
       // tombstones can discard a local edit that has not been acknowledged.
       for (const id of response.deletedRecordIds || []) {
         confirmedDeletedRecordIds.add(id)
-        pendingRecordFingerprints.delete(id); recordCommands.delete(id)
+        pendingRecordFingerprints.delete(id); recordCommands.delete(id); deletedRecordCommands.delete(id)
+        pendingDeletedRecordIds.delete(id)
         confirmedRecordFingerprints.delete(id)
       }
       for (const id of response.deletedCardIds || []) {
@@ -558,7 +559,8 @@ export function useMatchCollaboration() {
         if (revision <= Math.max(snapshotRevision, recordVersions.get(id) || 0)) continue
         recordVersions.set(id, revision); serverRecords.delete(id); recordsChanged = true
         confirmedDeletedRecordIds.add(id)
-        pendingRecordFingerprints.delete(id); recordCommands.delete(id)
+        pendingRecordFingerprints.delete(id); recordCommands.delete(id); deletedRecordCommands.delete(id)
+        pendingDeletedRecordIds.delete(id)
         confirmedRecordFingerprints.delete(id)
       }
       if (recordsChanged || (force && (event.records || event.deletedRecordIds))) {
@@ -603,10 +605,14 @@ export function useMatchCollaboration() {
       }
     }
 
-    let recoveryAttempts = 0, nextRecoveryAt = 0
+    let recoveryAttempts = 0, nextRecoveryAt = 0, recoveryRequested = false
     const poll = async () => {
-      if (stopped || polling || current !== session || Date.now() < nextRecoveryAt) return
+      if (stopped || current !== session) return
+      // A resync received during a read is still work to do after that read.
+      if (polling) { recoveryRequested = true; return }
+      if (Date.now() < nextRecoveryAt) return
       polling = true
+      recoveryRequested = false
       try {
         const response = await liveRoom.readSnapshot(gmId, side) as DraftResponse
         if (current !== session) return
@@ -628,9 +634,16 @@ export function useMatchCollaboration() {
           }
           return
         }
+        // A newer live delta does not contain the changes this snapshot was
+        // recovering. If it overtakes the read, fetch a fresh boundary instead
+        // of silently ending recovery with a hole in the records stream.
+        if (response.status === 'ok' && response.revision < latestRevision) recoveryRequested = true
         applyDraftResponse(response)
       } catch (error: any) {
-        if (stopped || current !== session || error?.status === 403) return
+        if (stopped || current !== session || error?.status === 403) {
+          recoveryRequested = false
+          return
+        }
         // Keep the visible state and outbox. Retry gaps even while the socket
         // remains online, where the ordinary fallback poll is disabled.
         const delay = Math.min(4_000, 500 * 2 ** recoveryAttempts++)
@@ -639,6 +652,9 @@ export function useMatchCollaboration() {
         recoveryTimer = setTimeout(() => { recoveryTimer = undefined; void poll() }, delay)
       } finally {
         polling = false
+        if (recoveryRequested && !recoveryTimer && !stopped && current === session) {
+          recoveryTimer = setTimeout(() => { recoveryTimer = undefined; void poll() }, 100)
+        }
       }
     }
     pollOnce = poll
@@ -852,7 +868,12 @@ export function useMatchCollaboration() {
         }
         for (const [commands, deleted] of [[deletedRecordCommands, pendingDeletedRecordIds], [deletedCardCommands, pendingDeletedCardIds], [deletedSubCommands, pendingDeletedSubIds]] as const) {
           for (const [id, commandId] of commands) {
-            if (commandId === settledCommand.commandId) { commands.delete(id); deleted.delete(id) }
+            if (commandId !== settledCommand.commandId) continue
+            // A receipt alone does not update serverRecords. Keep ACT deletion
+            // protection until its delta/snapshot supplies the tombstone, or
+            // an older echo can bring the row back after this ACK.
+            if (ack && commands === deletedRecordCommands) continue
+            commands.delete(id); deleted.delete(id)
           }
         }
         if (setupCommandId === settledCommand.commandId) { pendingSetupFingerprint = ''; setupCommandId = '' }
@@ -862,6 +883,10 @@ export function useMatchCollaboration() {
       } else if (response.inputSetup) applySetup({ ...response.inputSetup, forceApply: Boolean(ack) })
       else if (response.event?.type === 'delta') applyDelta(response.event, Boolean(ack))
       else if (response.event?.type === 'resync') void poll()
+      if (ack && [...deletedRecordCommands.values()].includes(ack.commandId)) {
+        latestRevision = Math.max(latestRevision, Number(response.savedRevision || 0))
+        void poll()
+      }
       if (ack && response.payload && response.revision < latestRevision) void poll()
       if (response.acceptServer && response.replayCommands) restorePendingCommands(response.replayCommands)
     })

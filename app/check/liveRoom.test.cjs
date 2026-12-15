@@ -1489,6 +1489,88 @@ function collaborationEnvironment(queued = [], snapshotReader) {
   return { game, initial, collaboration, handlers, commands, recoveryTimers, intervals, socketState, advance: ms => { now += ms }, receive: event => receive(event), receiveRoom: event => receiveRoom(event) }
 }
 
+for (const repeatResync of [false, true]) for (const action of ['act', 'player', 'delete']) test(`recovery overtaken by a live ACT still restores a missed ${action} without re-entry (repeat resync: ${repeatResync})`, async () => {
+  const held = deferred()
+  let reads = 0, recovered
+  const env = collaborationEnvironment([], async () => ++reads === 1 ? held.promise : recovered)
+  await env.collaboration.start(env.game, env.handlers, env.initial); await settle()
+  const changed = { ...env.initial.payload.records[0], ...(action === 'act' ? { act: 'K' } : { playerId: 'changed' }) }
+  const snapshot = { ...env.initial, revision: 6,
+    payload: { ...env.initial.payload, records: action === 'delete' ? [] : [changed] },
+    ...(action === 'delete' ? { deletedRecordIds: ['r'] } : {}) }
+  env.receive({ type: 'resync' }); await settle()
+  // Another recovery notification arrives while the first read is running.
+  if (repeatResync) env.receive({ type: 'resync' })
+  const newRecord = { ...env.initial.payload.records[0], id: 'new' }
+  env.receive({ type: 'mutation', event: { type: 'delta', gmId: 'm', side: 'H', roomEpoch: 0, revision: 7, records: [newRecord] } })
+  recovered = { ...snapshot, revision: 7, payload: { ...snapshot.payload, records: [...snapshot.payload.records, newRecord] } }
+  held.resolve(snapshot); await settle()
+  // Recovery can be coalesced, but must not disappear just because the socket is online.
+  for (const timer of [...env.recoveryTimers]) { env.advance(timer.delay); timer.callback(); await settle() }
+  assert.equal(reads, 2)
+  assert.equal(env.game.records.find(row => row.id === 'new')?.id, 'new')
+  if (action === 'delete') assert.equal(env.game.records.some(row => row.id === 'r'), false)
+  else assert.equal(env.game.records.find(row => row.id === 'r')[action === 'act' ? 'act' : 'playerId'], action === 'act' ? 'K' : 'changed')
+  env.collaboration.stop()
+})
+
+test('a solo deletion stays hidden after an ACK without its delta until recovery confirms it', async () => {
+  const held = deferred()
+  const env = collaborationEnvironment([], async () => held.promise)
+  await env.collaboration.start(env.game, env.handlers, env.initial); await settle()
+  env.game.records = []
+  await env.collaboration.removeRecord(env.game, 'r')
+  const command = { commandId: 'delete', kind: 'draft', request: env.commands.at(-1).request }
+  env.receiveRoom({ pendingCommand: command })
+  env.receiveRoom({ ackCommand: command, savedRevision: 6 })
+  // An old snapshot arriving after the receipt must not resurrect the row.
+  env.receive({ type: 'draft', response: env.initial })
+  assert.equal(env.game.records.length, 0)
+  held.resolve({ ...env.initial, revision: 6, deletedRecordIds: ['r'], payload: { ...env.initial.payload, records: [] } })
+  await settle()
+  env.receive({ type: 'draft', response: { ...env.initial, revision: 7 } })
+  assert.equal(env.game.records.length, 0)
+  env.collaboration.stop()
+})
+
+test('a resync during a current snapshot is followed up and leaving cancels that recovery', async () => {
+  const held = deferred()
+  let reads = 0
+  const env = collaborationEnvironment([], async () => { reads++; return held.promise })
+  await env.collaboration.start(env.game, env.handlers, env.initial); await settle()
+  env.receive({ type: 'resync' }); await settle()
+  env.receive({ type: 'resync' })
+  held.resolve(env.initial); await settle()
+  assert.equal(reads, 1)
+  assert.equal(env.recoveryTimers.length, 1)
+  env.collaboration.stop()
+  assert.equal(env.recoveryTimers.length, 0)
+})
+
+for (const rejected of [false, true]) test(`solo deletion ${rejected ? 'rejection releases' : 'delta confirms'} protection without an extra read`, async () => {
+  let reads = 0
+  const env = collaborationEnvironment([], async initial => { reads++; return initial })
+  await env.collaboration.start(env.game, env.handlers, env.initial); await settle()
+  env.game.records = []
+  await env.collaboration.removeRecord(env.game, 'r')
+  const command = { commandId: 'delete', kind: 'draft', request: env.commands.at(-1).request }
+  env.receiveRoom({ pendingCommand: command })
+  if (rejected) {
+    env.receiveRoom({ rejectedCommand: command })
+    env.receive({ type: 'draft', response: env.initial })
+    assert.equal(env.game.records.length, 1)
+  } else {
+    env.receiveRoom({ ackCommand: command, savedRevision: 6,
+      event: { type: 'delta', gmId: 'm', side: 'H', roomEpoch: 0, revision: 6, deletedRecordIds: ['r'] } })
+    env.receive({ type: 'draft', response: { ...env.initial, revision: 7 } })
+    assert.equal(env.game.records.length, 0)
+  }
+  await settle()
+  assert.equal(reads, 0)
+  assert.equal(env.recoveryTimers.length, 0)
+  env.collaboration.stop()
+})
+
 test('confirmed ACT deletion clears a pending local edit and cannot be undone by echoes', async () => {
   const env = collaborationEnvironment()
   await env.collaboration.start(env.game, env.handlers, env.initial); await settle()
