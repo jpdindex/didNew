@@ -2262,6 +2262,41 @@ test('durable Draft lineup restores a cleared screen when setup lineup is empty'
   env.collaboration.stop()
 })
 
+for (const removedSlot of ['o9', 'gk', 'b1']) test(`lineup removal preserves ${removedSlot} as empty and keeps recorded players on both pages`, () => {
+  const formation = load('utils/formationLayout.ts', {})
+  const original = { gk: 'keeper', ...Object.fromEntries(formation.orderedOutfieldSlotIds('4-3-3').map((slot, index) => [slot, `p${index}`])), b0: 'bench0', b1: 'bench1', b2: 'bench2' }
+  const squad = Object.values(original).map(playerId => ({ playerId, no: playerId, name: playerId, pos: playerId === 'keeper' ? 'GK' : 'MF' }))
+  const savedRecord = { id: 'act-before-lineup-edit', half: 'H1', seconds: 10, seq: 1, act: 'P', res: 'O', area: 1, playerId: original[removedSlot] }
+  for (const file of ['TeamSelection.vue', 'DidInput.vue']) {
+    const game = { value: { formationKey: '4-3-3', assigned: { ...original }, subs: [], side: 'left', inputMode: '분석', records: [savedRecord] } }
+    const source = fs.readFileSync(path.resolve(__dirname, '../pages', file), 'utf8')
+    const lobby = fs.readFileSync(path.resolve(__dirname, '../pages/TeamSelection.vue'), 'utf8')
+    const draft = fs.readFileSync(path.resolve(__dirname, '../composables/useMatchDraft.ts'), 'utf8')
+    const functions = [lobby.match(/function removeFromSlot\([\s\S]*?\n}/)[0], draft.match(/function assignedLineup\([\s\S]*?\n}/)[0], source.match(/function applyInputSetup\([\s\S]*?\n}/)[0]].join('\n')
+    const context = vm.createContext({ game, ...formation, matchInfoEditable: { value: true }, activeSlot: { value: null },
+      editingSubIndex: { value: null }, subOutSlot: { value: null }, subInSlot: { value: null }, HALF_ORDER: { H1: 0, H2: 1 }, appliedSetupRevision: -1,
+      pendingSetupFingerprint: '', setupFingerprint: value => JSON.stringify(value), nextTick: callback => callback() })
+    vm.runInContext(transformSync(functions, { loader: 'ts', format: 'cjs' }).code, context)
+    context.removeFromSlot(removedSlot)
+    const expected = { ...original }; delete expected[removedSlot]
+    const lineup = context.assignedLineup(game.value, squad)
+    context.applyInputSetup({ formationKey: '4-3-3', lineup, subs: [], fieldSide: 'left', inputMode: '분석', revision: 2 })
+    assert.deepEqual({ ...game.value.assigned }, expected, file)
+    assert.equal(game.value.records[0], savedRecord, file)
+    assert.equal(game.value.records[0].playerId, original[removedSlot], file)
+  }
+})
+
+test('legacy lineup lanes still restore by their independent saved order', () => {
+  const formation = load('utils/formationLayout.ts', {})
+  const slots = formation.orderedOutfieldSlotIds('4-3-3')
+  const lineup = [{ playerId: 'keeper', type: 'START', slot: 'GK', pos: 'GK', order: 1 },
+    ...slots.map((slot, index) => ({ playerId: `p${index}`, type: 'START', slot: 'START', order: index + 1 })),
+    { playerId: 'bench', type: 'BENCH', slot: 'BENCH', order: 1 }]
+  assert.deepEqual({ ...formation.assignmentsFromLineup('4-3-3', lineup) },
+    { gk: 'keeper', ...Object.fromEntries(slots.map((slot, index) => [slot, `p${index}`])), b0: 'bench' })
+})
+
 test('both pages retain starter and bench choices when an empty setup arrives', () => {
   const formation = load('utils/formationLayout.ts', {})
   const lineup = [{ playerId: 'gk', type: 'START', slot: 'gk', order: 1 },

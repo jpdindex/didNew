@@ -233,9 +233,30 @@ export function assignmentsFromLineup(formationKey: string, lineup: DurableLineu
   const bench = valid.filter(entry => entry.type === 'BENCH').sort(byOrder)
   const outfieldSlots = orderedOutfieldSlotIds(formationKey)
 
+  function restoreLane(entries: typeof valid, slots: string[]): Array<[string, string]> {
+    const assigned = new Map<string, string>()
+    const withoutPosition: typeof valid = []
+    for (const entry of entries) {
+      // Saved order identifies a position, not an index in the remaining list.
+      // Removing a player must leave that button empty instead of shifting
+      // everyone behind it. Keep the independent historic START/BENCH orders.
+      const order = entryOrder(entry)
+      const slot = (Number.isInteger(order) ? slots[order - 1] : undefined)
+        ?? (typeof entry.slot === 'string' && slots.includes(entry.slot) ? entry.slot : undefined)
+      if (slot && !assigned.has(slot)) assigned.set(slot, entry.playerId)
+      else withoutPosition.push(entry)
+    }
+    // Only legacy entries without a usable position need sequential placement.
+    for (const entry of withoutPosition) {
+      const slot = slots.find(candidate => !assigned.has(candidate))
+      if (slot) assigned.set(slot, entry.playerId)
+    }
+    return [...assigned]
+  }
+
   return Object.fromEntries([
     ...(goalkeeper ? [['gk', goalkeeper.playerId] as const] : []),
-    ...outfield.slice(0, outfieldSlots.length).map((entry, index) => [outfieldSlots[index], entry.playerId] as const),
-    ...bench.slice(0, BENCH_IDS.length).map((entry, index) => [BENCH_IDS[index], entry.playerId] as const),
+    ...restoreLane(outfield, outfieldSlots),
+    ...restoreLane(bench, BENCH_IDS),
   ])
 }
