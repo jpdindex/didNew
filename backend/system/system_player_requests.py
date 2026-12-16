@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from backend.system.system_firestore import BackendError, CurrentUser, get_firestore_client
 
 MANAGER_EMAILS = frozenset({'jpdindex@gmail.com'})
-MANAGER_NOTIFICATION_RECIPIENT = '__player_request_manager__'
+MANAGER_NOTIFICATION_RECIPIENT = 'player-request-manager'
 
 
 def request_notification_ref(db, recipient: str, kind: str, request_id: str):

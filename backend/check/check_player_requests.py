@@ -63,6 +63,10 @@ class Collection:
         if key is None:
             self.db.counter += 1
             key = f'new-{self.db.counter}'
+        # Match production Firestore's reserved document-ID restriction so
+        # notification paths cannot pass locally and fail after deployment.
+        if re.fullmatch(r'__.*__', key):
+            raise ValueError(f'Reserved Firestore document ID: {key}')
         return Reference(self.db, f'{self.path}/{key}')
 
     def where(self, filter):
