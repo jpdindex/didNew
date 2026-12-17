@@ -1672,6 +1672,182 @@ def test_tactic_binding_preserves_distinct_simultaneous_positions():
     assert any(d['document_id'] == 'legacy-pass' for d in passes)
 
 
+@pytest.mark.parametrize('change', ['coordinates', 'player', 'clock'])
+def test_tactic_link_preserves_legacy_id_and_uid_after_raw_edits(change):
+    evidence, mid = preview_fixture()
+    original = next(d for d in build(evidence, mid)['documents']
+                    if d['collection'] == 'TACTIC' and d['data']['t_code'] == 'HX'
+                    and d['data']['gr_act_code'] == 'P')
+    legacy = deepcopy(original['data'])
+    legacy.pop(delivery.TACTIC_SOURCE_FIELD)
+    legacy.update(uid='original-legacy-uid', manualLabel='keep')
+    evidence['target_existing']['TACTIC'] = [{'id': 'legacy-pass', 'data': legacy}]
+    first = build(evidence, mid)
+    assert first['validation_passed'], first['errors']
+    linked = next(d for d in first['documents'] if d['document_id'] == 'legacy-pass')
+    assert linked['data']['DID_RECORD_PATH'] == f'matches/{mid}/recordings/H/records/pass'
+    evidence['target_existing']['TACTIC'][0]['data'] = deepcopy(linked['data'])
+    record = next(i for i in evidence['source_recordings'] if i['side'] == 'H')['children']['records'][0]
+    if change == 'coordinates':
+        record['data'].update(posX=73, posY=23, shootPosX=42, shootPosY=17)
+    elif change == 'player':
+        record['data']['playerId'] = 'OWN'
+    else:
+        record['data']['halfSeconds'] = 298
+    result = build(evidence, mid)
+    assert result['validation_passed'], result['errors']
+    updated = next(d for d in result['documents'] if d['document_id'] == 'legacy-pass')
+    assert updated['data']['DID_RECORD_PATH'] == linked['data']['DID_RECORD_PATH']
+    assert updated['data']['uid'] == 'original-legacy-uid'
+    assert updated['data']['manualLabel'] == 'keep'
+    if change == 'player':
+        assert updated['data']['p_id'] == 'OWN'
+    elif change == 'clock':
+        assert updated['data']['gr_half_seconds'] == 298
+    else:
+        assert updated['data']['gr_pos_x'] == pitch_coordinate(73, 971)
+        assert updated['data']['gr_shoot_pos_x'] == 42
+
+
+def _linked_tactic_event():
+    return dict(gm_id='match', t_code='TEAM', gr_half='H1', gr_half_seconds=5,
+                gt_id='new-path', p_id='7157', gr_act_code='S', gr_res_code='G',
+                gr_pos_x=20, gr_pos_y=30, gr_shoot_pos_x=40, gr_shoot_pos_y=50,
+                DID_RECORD_PATH='matches/match/recordings/A/records/record1')
+
+
+def test_tactic_link_uses_raw_id_when_player_path_and_coordinates_change():
+    event = _linked_tactic_event()
+    rows = [{'id': 'legacy-id', 'data': dict(event, p_id='3567', gt_id='old-path',
+                                           gr_pos_x=99, gr_shoot_pos_y=12,
+                                           gr_half_seconds=10, gr_act_code='H')}]
+    assert delivery.matching_rows('TACTIC', event, rows) == rows
+
+
+def test_tactic_bootstraps_unique_legacy_record_despite_player_or_coordinate_edits():
+    event = _linked_tactic_event()
+    old = dict(event, p_id='3567', gt_id='old-path', gr_pos_x=99)
+    old.pop(delivery.TACTIC_SOURCE_FIELD)
+    rows = [{'id': 'legacy-id', 'data': old}]
+    counts = {delivery.tactic_legacy_key(event): 1}
+    assert delivery.matching_rows('TACTIC', event, rows, tactic_source_counts=counts) == rows
+    assert not delivery.matching_rows('TACTIC', event, rows)
+
+
+@pytest.mark.parametrize('sources,targets', [(2, 1), (1, 2)])
+def test_tactic_does_not_guess_first_link_for_simultaneous_records(sources, targets):
+    event = _linked_tactic_event()
+    old = dict(event, p_id='3567', gr_pos_x=99)
+    old.pop(delivery.TACTIC_SOURCE_FIELD)
+    rows = [{'id': str(n), 'data': old} for n in range(targets)]
+    assert not delivery.matching_rows('TACTIC', event, rows,
+        tactic_source_counts={delivery.tactic_legacy_key(event): sources})
+
+
+def test_tactic_bootstrap_counts_raw_outside_selected_shooting_sequences():
+    evidence, mid = preview_fixture()
+    item = next(i for i in evidence['source_recordings'] if i['side'] == 'H')
+    duplicate = deepcopy(item['children']['records'][0])
+    duplicate['id'] = 'other-possession'
+    duplicate['data']['playerId'] = 'OWN'
+    item['children']['records'].append(duplicate)
+    counts = delivery.tactic_legacy_source_counts(evidence, mid)
+    projected = dict(tactic_projection(item, duplicate, 'different-path'), t_code='HX')
+    assert counts[delivery.tactic_legacy_key(projected)] == 2
+
+
+@pytest.mark.parametrize('path', ['wrong', 3, 'matches/other/recordings/A/records/record1',
+                                 'matches/match/recordings/X/records/record1',
+                                 'matches/match/recordings/A/records/'])
+def test_tactic_rejects_invalid_or_cross_match_source_paths(path):
+    event = dict(_linked_tactic_event(), DID_RECORD_PATH=path)
+    with pytest.raises(ValueError, match='Invalid DID TACTIC'):
+        delivery.matching_rows('TACTIC', event, [])
+
+
+def test_tactic_cannot_reassign_a_document_linked_to_another_raw_record():
+    event = _linked_tactic_event()
+    rows = [{'id': 'other-record', 'data': dict(event,
+        DID_RECORD_PATH='matches/match/recordings/A/records/record2')}]
+    with pytest.raises(ValueError, match='different DID record'):
+        delivery.matching_rows('TACTIC', event, rows)
+
+
+def test_tactic_link_cannot_reassign_another_match_even_if_path_was_copied():
+    event = _linked_tactic_event()
+    with pytest.raises(ValueError, match='destination match'):
+        delivery.matching_rows('TACTIC', event, [{'id': 'bad-link', 'data': dict(event, gm_id='other')}])
+
+
+def test_tactic_duplicate_source_links_remain_ambiguous():
+    event = _linked_tactic_event()
+    rows = [{'id': str(n), 'data': dict(event, gr_pos_x=n)} for n in range(2)]
+    assert delivery.matching_rows('TACTIC', event, rows) == rows
+
+
+def test_tactic_stable_destination_id_cannot_overwrite_a_foreign_source_link():
+    evidence, mid = preview_fixture()
+    original = next(d for d in build(evidence, mid)['documents'] if d['collection'] == 'TACTIC')
+    old = dict(original['data'], DID_RECORD_PATH=f'matches/{mid}/recordings/A/records/unrelated',
+               gr_half_seconds=999)
+    evidence['target_existing']['TACTIC'] = [{'id': original['document_id'], 'data': old}]
+    result = build(evidence, mid)
+    assert not result['validation_passed']
+    assert any('different DID record' in error for error in result['errors'])
+
+
+def test_tactic_source_link_backfill_is_sent_once_with_latest_and_keeps_legacy_ids():
+    evidence, mid = preview_fixture()
+    for item in evidence['source_recordings']:
+        item['recording']['teamRating'].update(apxGrade='F', tpxGrade='F', fpxGrade='F')
+    def generate():
+        return delivery.generate_delivery(evidence, evidence['did_matches'], [], {},
+                                          {'documents': [], 'new_season': False}, match_only=True)
+    initial = generate()
+    assert initial['validation_passed'], initial['errors']
+    for doc in initial['documents']:
+        value = deepcopy(doc['data'])
+        if doc['collection'] == 'TACTIC':
+            value.pop(delivery.TACTIC_SOURCE_FIELD)
+        evidence['target_existing'].setdefault(doc['collection'], []).append(
+            {'id': doc['document_id'], 'data': value})
+    first = generate()
+    assert first['validation_passed'], first['errors']
+    delivery.retain_changed_documents(first, evidence['target_existing'])
+    assert len(first['documents']) == 4
+    assert {d['collection'] for d in first['documents']} == {'TACTIC'}
+    for doc in first['documents']:
+        old = next(r for r in evidence['target_existing']['TACTIC'] if r['id'] == doc['document_id'])
+        assert old['data']['uid'] == doc['data']['uid']
+        old['data'] = deepcopy(doc['data'])
+    second = generate()
+    assert second['validation_passed'], second['errors']
+    delivery.retain_changed_documents(second, evidence['target_existing'])
+    assert not second['documents']
+
+
+def test_tactic_deleted_raw_record_still_requires_reviewed_reconciliation():
+    evidence, mid = preview_fixture()
+    for item in evidence['source_recordings']:
+        item['recording']['teamRating'].update(apxGrade='F', tpxGrade='F', fpxGrade='F')
+    def generate():
+        return delivery.generate_delivery(evidence, evidence['did_matches'], [], {},
+                                          {'documents': [], 'new_season': False}, match_only=True)
+    initial = generate()
+    for doc in initial['documents']:
+        evidence['target_existing'].setdefault(doc['collection'], []).append(
+            {'id': doc['document_id'], 'data': deepcopy(doc['data'])})
+    item = next(i for i in evidence['source_recordings'] if i['side'] == 'H')
+    item['children']['records'].pop(0)
+    kpi = calculate_kpis(source_records(item)).team_kpi
+    item['recording']['kpi'] = kpi
+    item['recording']['teamRating']['apx'] = kpi['DAP'] / 4
+    result = generate()
+    assert not result['validation_passed']
+    assert any('TACTIC: 1 unmatched target documents' in error for error in result['errors'])
+    assert all(doc.get('action') != 'delete' for doc in result['documents'])
+
+
 def test_sql_tactic_excludes_non_shooting_paths_but_preserves_own_identity():
     game, infos, children, codes = sql_fixture()
     goal = children['H']['ff_game_record'][0]

@@ -551,7 +551,77 @@ def path_ids_equivalent(left, right):
         return False
 
 
-def matching_rows(collection, data, rows):
+TACTIC_SOURCE_FIELD = 'DID_RECORD_PATH'
+
+
+def tactic_record_path(match_id, side, record_id):
+    if (side not in ('H', 'A') or any(not isinstance(value, str) or not value or '/' in value
+                                    for value in (match_id, record_id))):
+        raise ValueError('Invalid DID TACTIC record identity')
+    return f'matches/{match_id}/recordings/{side}/records/{record_id}'
+
+
+def tactic_source_identity(data):
+    path = data.get(TACTIC_SOURCE_FIELD)
+    if path in (None, ''):
+        return None
+    parts = path.split('/') if isinstance(path, str) else []
+    if (len(parts) != 6 or parts[0] != 'matches' or parts[2] != 'recordings'
+            or parts[4] != 'records' or parts[1] != data.get('gm_id')):
+        raise ValueError('Invalid DID TACTIC record path')
+    identity = (parts[1], parts[3], parts[5])
+    if tactic_record_path(*identity) != path:
+        raise ValueError('Invalid DID TACTIC record path')
+    return identity
+
+
+def assert_tactic_source_link(data, row):
+    previous = row['data'].get(TACTIC_SOURCE_FIELD)
+    if previous not in (None, '', data[TACTIC_SOURCE_FIELD]):
+        raise ValueError(f'TACTIC: destination belongs to a different DID record: {row["id"]}')
+    if row['data'].get('gm_id') != data['gm_id']:
+        raise ValueError(f'TACTIC: DID record link conflicts with destination match: {row["id"]}')
+
+
+def tactic_legacy_key(data):
+    # Used only to establish an unambiguous first link for old SQL documents.
+    return tuple(data.get(key) for key in ('gm_id', 't_code', 'gr_half', 'gr_half_seconds',
+                                         'gr_act_code', 'gr_res_code'))
+
+
+def tactic_legacy_source_counts(evidence, match_id):
+    counts = Counter()
+    for item in evidence.get('source_recordings', []):
+        if item['match_id'] != match_id:
+            continue
+        try:
+            idx = resolve_team_code(evidence['ai_samples']['code'],
+                                    season_label(item['match']['seasonId']),
+                                    item['recording'].get('teamId'))['IDX_CODE']
+        except (KeyError, TypeError, ValueError):
+            # Normal source validation reports this; do not bootstrap links.
+            continue
+        # Include all RAW at a clock, even rows not selected for TACTIC, so a
+        # simultaneous possession event cannot be mistaken for a changed shot.
+        for row in item['children']['records']:
+            value = row['data']
+            if value.get('half') not in ('H1', 'H2'):
+                continue
+            counts[tactic_legacy_key({'gm_id': match_id, 't_code': idx,
+                'gr_half': value['half'], 'gr_half_seconds': value.get('halfSeconds'),
+                'gr_act_code': value.get('act') or None,
+                'gr_res_code': 'G' if value.get('res') == 'GOAL' else value.get('res')})] += 1
+    return counts
+
+
+def matching_rows(collection, data, rows, *, tactic_source_counts=None):
+    source = tactic_source_identity(data) if collection == 'TACTIC' else None
+    if source:
+        linked = [row for row in rows if row['data'].get(TACTIC_SOURCE_FIELD) == data[TACTIC_SOURCE_FIELD]]
+        if linked:
+            for row in linked:
+                assert_tactic_source_link(data, row)
+            return linked
     if collection == 'Player' and data.get('DID_CONTRACT_ID'):
         linked = [row for row in rows if
                   row['data'].get('DID_CONTRACT_ID') == data['DID_CONTRACT_ID']
@@ -565,12 +635,23 @@ def matching_rows(collection, data, rows):
         row['data'].get('DID_CONTRACT_ID') not in (None, '', data['DID_CONTRACT_ID']) for row in exact
     ):
         raise ValueError('Player: existing period belongs to a different DID contract')
-    if exact or collection != 'TACTIC':
+    if not exact and collection == 'TACTIC':
+        # Only gt_id may differ in this legacy exact-event comparison.
+        exact = [row for row in rows if
+                 all(a == b for n, (a, b) in enumerate(zip(key, natural_key(collection, row['data']))) if n != 4)
+                 and path_ids_equivalent(data.get('gt_id'), row['data'].get('gt_id'))]
+    if source and exact:
+        for row in exact:
+            assert_tactic_source_link(data, row)
+    if exact or collection != 'TACTIC' or not source or tactic_source_counts is None:
         return exact
-    # Only gt_id may differ. Coordinates, player, clock and action still bind.
-    return [row for row in rows if
-            all(a == b for n, (a, b) in enumerate(zip(key, natural_key(collection, row['data']))) if n != 4)
-            and path_ids_equivalent(data.get('gt_id'), row['data'].get('gt_id'))]
+    legacy_key = tactic_legacy_key(data)
+    legacy = [row for row in rows if tactic_legacy_key(row['data']) == legacy_key]
+    if (tactic_source_counts.get(legacy_key, 0) == 1 and len(legacy) == 1
+            and legacy[0]['data'].get(TACTIC_SOURCE_FIELD) in (None, '')):
+        assert_tactic_source_link(data, legacy[0])
+        return legacy
+    return []
 
 
 def select_contract(contracts: list[dict[str, Any]], match: dict[str, Any], team_id: str,
@@ -622,6 +703,7 @@ def build_preview(evidence: dict[str, Any], match_id: str, *, covers: Any, match
     report['excluded']['halves'] = ['H3', 'H4']
     report['type_checks'] = {'checked': 0, 'unobserved_fields': [], 'null_only_fields': []}
     target = evidence.get('target_existing', {})
+    tactic_source_counts = tactic_legacy_source_counts(evidence, match_id)
     index: dict[str, dict[tuple[Any, ...], list[dict[str, Any]]]] = {}
     for collection, rows in target.items():
         index[collection] = defaultdict(list)
@@ -637,8 +719,13 @@ def build_preview(evidence: dict[str, Any], match_id: str, *, covers: Any, match
     def emit(collection, data, source_key=None):
         if collection in EXCLUDED_COLLECTIONS:
             return
+        if collection == 'TACTIC':
+            if not isinstance(source_key, tuple) or len(source_key) != 3:
+                raise ValueError('TACTIC requires a DID source record identity')
+            data = {**data, TACTIC_SOURCE_FIELD: tactic_record_path(*source_key)}
         key = natural_key(collection, data)
-        rows = matching_rows(collection, data, target.get(collection, []))
+        rows = matching_rows(collection, data, target.get(collection, []),
+                             tactic_source_counts=tactic_source_counts)
         if len(rows) > 1:
             report['errors'].append(f'{collection}: ambiguous existing identity {key}')
             return
@@ -650,6 +737,8 @@ def build_preview(evidence: dict[str, Any], match_id: str, *, covers: Any, match
         old = rows[0] if rows else None
         candidate_id = stable_id(collection, identity[1])
         own_rows = [r for r in target.get(collection, []) if r['id'] == candidate_id]
+        if collection == 'TACTIC' and own_rows:
+            assert_tactic_source_link(data, own_rows[0])
         if own_rows and old and own_rows[0]['id'] != old['id']:
             report['errors'].append(f'{collection}: stable ID conflicts with legacy document')
             return
@@ -4082,7 +4171,7 @@ def generate_masters(evidence, fixtures, aggregate_items, slots, setup, mode, *,
     return report
 
 
-VALIDATION_POLICY = 'progressive-default-slot-aggregation-v34'
+VALIDATION_POLICY = 'progressive-default-slot-aggregation-v35-tactic-source-link'
 
 
 def dump(value):
