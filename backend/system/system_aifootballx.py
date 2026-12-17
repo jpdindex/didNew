@@ -589,6 +589,19 @@ def tactic_legacy_key(data):
                                          'gr_act_code', 'gr_res_code'))
 
 
+def tactic_result_change_key(data):
+    # A result may be corrected before an old SQL row gets its first DID link.
+    # Require the original actor and starting position to remain identifiable.
+    if (data.get('p_id') in (None, '', NULL) or not data.get('gr_act_code')
+            or data.get('gr_area_code') is None
+            or any(type(data.get(field)) not in (int, float) or not math.isfinite(data[field])
+                   for field in ('gr_pos_x', 'gr_pos_y'))):
+        return None
+    return ('result-change', *(data.get(key) for key in (
+        'gm_id', 't_code', 'gr_half', 'gr_half_seconds', 'p_id', 'gr_act_code',
+        'gr_area_code', 'gr_pos_x', 'gr_pos_y')))
+
+
 def tactic_legacy_source_counts(evidence, match_id):
     counts = Counter()
     for item in evidence.get('source_recordings', []):
@@ -607,10 +620,23 @@ def tactic_legacy_source_counts(evidence, match_id):
             value = row['data']
             if value.get('half') not in ('H1', 'H2'):
                 continue
-            counts[tactic_legacy_key({'gm_id': match_id, 't_code': idx,
+            data = {'gm_id': match_id, 't_code': idx,
                 'gr_half': value['half'], 'gr_half_seconds': value.get('halfSeconds'),
                 'gr_act_code': value.get('act') or None,
-                'gr_res_code': 'G' if value.get('res') == 'GOAL' else value.get('res')})] += 1
+                'gr_res_code': 'G' if value.get('res') == 'GOAL' else value.get('res')}
+            counts[tactic_legacy_key(data)] += 1
+            try:
+                pid = value.get('playerId')
+                data.update(p_id=('OWN' if pid == 'OWN' else str(player_identity(
+                    pid, evidence.get('player_profiles', {}).get(pid, {}))) if pid else NULL),
+                    gr_area_code=value.get('area'), gr_pos_x=pitch_coordinate(value.get('posX'), 971),
+                    gr_pos_y=pitch_coordinate(value.get('posY'), 634))
+                position_key = tactic_result_change_key(data)
+                if position_key is not None:
+                    counts[position_key] += 1
+            except (TypeError, ValueError):
+                # Invalid RAW must not become evidence for a first link.
+                continue
     return counts
 
 
@@ -651,6 +677,13 @@ def matching_rows(collection, data, rows, *, tactic_source_counts=None):
             and legacy[0]['data'].get(TACTIC_SOURCE_FIELD) in (None, '')):
         assert_tactic_source_link(data, legacy[0])
         return legacy
+    position_key = tactic_result_change_key(data)
+    if position_key is not None and tactic_source_counts.get(position_key, 0) == 1:
+        legacy = [row for row in rows if tactic_result_change_key(row['data']) == position_key]
+        if (len(legacy) == 1 and legacy[0]['data'].get(TACTIC_SOURCE_FIELD) in (None, '')
+                and legacy[0]['data'].get('gr_res_code') != data.get('gr_res_code')):
+            assert_tactic_source_link(data, legacy[0])
+            return legacy
     return []
 
 
@@ -4171,7 +4204,7 @@ def generate_masters(evidence, fixtures, aggregate_items, slots, setup, mode, *,
     return report
 
 
-VALIDATION_POLICY = 'progressive-default-slot-aggregation-v35-tactic-source-link'
+VALIDATION_POLICY = 'progressive-default-slot-aggregation-v36-tactic-result-change'
 
 
 def dump(value):

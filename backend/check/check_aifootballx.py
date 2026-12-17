@@ -1734,6 +1734,120 @@ def test_tactic_bootstraps_unique_legacy_record_despite_player_or_coordinate_edi
     assert not delivery.matching_rows('TACTIC', event, rows)
 
 
+@pytest.mark.parametrize('case', [
+    ('0013', 'H', '7466', 'S', 'H1', 843, 11, 194, 'B', 424, 276),
+    ('0016', 'A', '7125', 'H', 'H2', 2926, 120, 270, 'LX', 0, 0),
+])
+def test_tactic_bootstraps_result_corrections_before_first_source_link(case):
+    number, side, pid, act, half, seconds, x, y, result, sx, sy = case
+    evidence, _ = preview_fixture()
+    mid = '20262027eplj2rgn13na28rd2b8q' + number
+    item = next(i for i in evidence['source_recordings'] if i['side'] == side)
+    item['match_id'] = mid
+    item['recording']['halves']['H1']['seconds'] = 2832
+    raw = {'id': 'original-sql-record', 'data': {
+        'half': half, 'halfSeconds': seconds, 'seq': 0, 'act': act, 'res': result,
+        'area': 2, 'playerId': pid.zfill(10), 'posX': x / 971 * 100,
+        'posY': y / 634 * 100, 'shootPosX': sx, 'shootPosY': sy,
+        'legacyPathId': 'corrected-path', 'legacyKpiFlags': {'shot': True}}}
+    item['children']['records'] = [raw]
+    event = dict(tactic_projection(item, raw, 'corrected-path'), t_code=side + 'X',
+                 DID_RECORD_PATH=delivery.tactic_record_path(mid, side, raw['id']))
+    old = dict(event, gr_res_code='O', gt_id='original-path', gr_pos_x=x, gr_pos_y=y,
+               gr_shoot_pos_x=0, gr_shoot_pos_y=0)
+    old.pop(delivery.TACTIC_SOURCE_FIELD)
+    rows = [{'id': 'legacy-tactic-id', 'data': old}]
+    counts = delivery.tactic_legacy_source_counts(evidence, mid)
+    assert counts[delivery.tactic_result_change_key(event)] == 1
+    assert delivery.matching_rows('TACTIC', event, rows, tactic_source_counts=counts) == rows
+    assert not delivery.matching_rows('TACTIC', event, rows)
+
+
+@pytest.mark.parametrize('changed', [
+    {'p_id': '9999'}, {'gr_pos_x': 99}, {'gr_pos_y': 99}, {'gr_area_code': 8},
+    {'gr_act_code': 'H'}, {'gr_half_seconds': 10}, {'gr_pos_x': None}, {'p_id': '\\N'},
+])
+def test_tactic_result_correction_requires_unchanged_actor_clock_action_and_start(changed):
+    event = dict(_linked_tactic_event(), gr_area_code=2)
+    old = dict(event, gr_res_code='O', gt_id='old-path', **changed)
+    old.pop(delivery.TACTIC_SOURCE_FIELD)
+    counts = {delivery.tactic_legacy_key(event): 1, delivery.tactic_result_change_key(event): 1}
+    assert not delivery.matching_rows('TACTIC', event, [{'id': 'old', 'data': old}],
+                                      tactic_source_counts=counts)
+
+
+@pytest.mark.parametrize('sources,targets', [(2, 1), (1, 2)])
+def test_tactic_result_correction_does_not_guess_between_duplicate_events(sources, targets):
+    event = dict(_linked_tactic_event(), gr_area_code=2)
+    old = dict(event, gr_res_code='O', gt_id='old-path')
+    old.pop(delivery.TACTIC_SOURCE_FIELD)
+    counts = {delivery.tactic_legacy_key(event): 1,
+              delivery.tactic_result_change_key(event): sources}
+    rows = [{'id': str(n), 'data': dict(old, gr_res_code='O' if n == 0 else 'RX')}
+            for n in range(targets)]
+    assert not delivery.matching_rows('TACTIC', event, rows, tactic_source_counts=counts)
+
+
+def test_tactic_result_correction_does_not_reassign_a_foreign_did_link():
+    event = dict(_linked_tactic_event(), gr_area_code=2)
+    old = dict(event, gr_res_code='O', gt_id='old-path',
+               DID_RECORD_PATH='matches/match/recordings/A/records/other')
+    counts = {delivery.tactic_legacy_key(event): 1, delivery.tactic_result_change_key(event): 1}
+    assert not delivery.matching_rows('TACTIC', event, [{'id': 'old', 'data': old}],
+                                      tactic_source_counts=counts)
+
+
+def test_tactic_result_correction_counts_unselected_raw_at_same_actor_and_position():
+    evidence, mid = preview_fixture()
+    item = next(i for i in evidence['source_recordings'] if i['side'] == 'H')
+    row = item['children']['records'][0]
+    row['data']['playerId'] = '0000007466'
+    duplicate = deepcopy(row)
+    duplicate['id'] = 'unselected-same-clock'
+    duplicate['data']['res'] = 'B'
+    duplicate['data']['legacyKpiFlags'] = {'shot': False}
+    item['children']['records'].append(duplicate)
+    projected = dict(tactic_projection(item, row, 'path'), t_code='HX')
+    counts = delivery.tactic_legacy_source_counts(evidence, mid)
+    assert counts[delivery.tactic_result_change_key(projected)] == 2
+
+
+def test_tactic_result_correction_updates_legacy_document_and_links_latest_once():
+    evidence, mid = preview_fixture()
+    for item in evidence['source_recordings']:
+        item['recording']['teamRating'].update(apxGrade='F', tpxGrade='F', fpxGrade='F')
+    home = next(i for i in evidence['source_recordings'] if i['side'] == 'H')
+    home['children']['records'][0]['data']['playerId'] = 'OWN'
+    def generate():
+        return delivery.generate_delivery(evidence, evidence['did_matches'], [], {},
+                                          {'documents': [], 'new_season': False}, match_only=True)
+    initial = generate()
+    assert initial['validation_passed'], initial['errors']
+    corrected_id = None
+    for doc in initial['documents']:
+        old = deepcopy(doc['data'])
+        if doc['collection'] == 'TACTIC':
+            old.pop(delivery.TACTIC_SOURCE_FIELD)
+            if old['t_code'] == 'HX' and old['gr_act_code'] == 'P':
+                old.update(gr_res_code='B', gt_id='outdated-path', uid='keep-original-uid')
+                corrected_id = doc['document_id']
+        evidence['target_existing'].setdefault(doc['collection'], []).append(
+            {'id': doc['document_id'], 'data': old})
+    result = generate()
+    assert result['validation_passed'], result['errors']
+    corrected = next(d for d in result['documents'] if d['document_id'] == corrected_id)
+    assert corrected['data']['gr_res_code'] == 'O'
+    assert corrected['data']['uid'] == 'keep-original-uid'
+    assert corrected['data']['DID_RECORD_PATH'] == f'matches/{mid}/recordings/H/records/pass'
+    for doc in result['documents']:
+        row = next(r for r in evidence['target_existing'][doc['collection']] if r['id'] == doc['document_id'])
+        row['data'] = deepcopy(doc['data'])
+    repeated = generate()
+    assert repeated['validation_passed'], repeated['errors']
+    delivery.retain_changed_documents(repeated, evidence['target_existing'])
+    assert not repeated['documents']
+
+
 @pytest.mark.parametrize('sources,targets', [(2, 1), (1, 2)])
 def test_tactic_does_not_guess_first_link_for_simultaneous_records(sources, targets):
     event = _linked_tactic_event()
