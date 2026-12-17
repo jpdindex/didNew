@@ -2582,7 +2582,7 @@ class JpdDidData:
         return any(True for _ in snapshots)
 
     def list_input_assignments(self) -> list[dict[str, Any]]:
-        """Show pre-start seats and removable assistants on active Drafts."""
+        """Show pre-start seats and removable assistants/managers after input starts."""
         drafts: list[tuple[Any, dict[str, Any], bool]] = []
         for snapshot in self.db.collection("inputDrafts").stream(retry=None, timeout=45):
             document = snapshot.to_dict() or {}
@@ -2592,7 +2592,7 @@ class JpdDidData:
             if not isinstance(participants, dict) or not participants:
                 continue
             started = self._draft_lifecycle(document) != "ready" or self._draft_has_records(snapshot.reference, document)
-            if started and not any(isinstance(values, dict) and values.get('role') == 'assistant'
+            if started and not any(isinstance(values, dict) and values.get('role') in {'assistant', 'manager'}
                                    for values in participants.values()):
                 continue
             drafts.append((snapshot, document, started))
@@ -2605,7 +2605,7 @@ class JpdDidData:
                     or parent is None or parent.parent.id != "matches"):
                 continue
             recorders = document.get("recorders") or {}
-            if not any(isinstance(entry, dict) and entry.get("rank") == "sub" for entry in recorders.values()):
+            if not any(isinstance(entry, dict) and entry.get("rank") in {'sub', 'manager'} for entry in recorders.values()):
                 continue
             final_keys.add((parent.id, snapshot.id))
             participants = {uid: {**entry, "role": {"main": "primary", "sub": "assistant", "manager": "manager"}.get(entry.get("rank"))}
@@ -2655,7 +2655,7 @@ class JpdDidData:
         return rows
 
     def release_input_assignment(self, gm_id: str, side: Side, *, user_id: str, released_by: str) -> dict[str, Any]:
-        """Remove a seat before input starts, or an assistant seat afterward.
+        """Remove a seat before input starts, or an assistant/manager afterward.
 
         Releasing the primary empties the whole team seat (assistant and
         managers included): nobody may stay on a Draft without its primary.
@@ -2678,8 +2678,8 @@ class JpdDidData:
                 entry = recorders.get(user_id)
                 if not isinstance(entry, dict):
                     raise BackendError("The analyst is not assigned to this team", status_code=404, code="assignment_not_found")
-                if entry.get("rank") != "sub":
-                    raise BackendError("Only an assistant assignment can be released after input starts", status_code=409, code="assignment_started")
+                if entry.get("rank") not in {'sub', 'manager'}:
+                    raise BackendError("Only assistant or manager assignments can be released after input starts", status_code=409, code="assignment_started")
                 recorders = {uid: values for uid, values in recorders.items() if uid != user_id}
                 transaction.update(recording_ref, {"recorders": recorders,
                     "recorderIds": sorted(recorders, key=lambda uid: recorders[uid].get("rank") != "main")})
@@ -2695,8 +2695,8 @@ class JpdDidData:
             if not snapshot.exists or current.get("liveClosed") or user_id not in participants:
                 raise BackendError("The analyst is not assigned to this team", status_code=404, code="assignment_not_found")
             started = self._draft_lifecycle(current) != "ready" or self._draft_has_records(reference, current, transaction=transaction)
-            if started and (participants[user_id].get('role') != 'assistant' or user_id == current.get('primaryUid')):
-                raise BackendError("Only an assistant assignment can be released after input starts", status_code=409, code="assignment_started")
+            if started and (participants[user_id].get('role') not in {'assistant', 'manager'} or user_id == current.get('primaryUid')):
+                raise BackendError("Only assistant or manager assignments can be released after input starts", status_code=409, code="assignment_started")
             primary_uid = current.get("primaryUid")
             clear_setup = participants[user_id].get("role") == "primary" or user_id == primary_uid
             substitutions = list(transaction.get(reference.collection("substitutions").limit(500))) if clear_setup else []

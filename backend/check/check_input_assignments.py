@@ -20,10 +20,13 @@ def draft_data():
     }
 
 
-def test_started_assignment_lists_assistant_and_keeps_primary_visible():
+@pytest.mark.parametrize('role', ['assistant', 'manager'])
+def test_started_assignment_lists_removable_role_and_keeps_primary_visible(role):
     data = object.__new__(JpdDidData)
     snapshot = Mock()
-    snapshot.to_dict.return_value = draft_data()
+    document = draft_data()
+    document['participants']['assistant']['role'] = role
+    snapshot.to_dict.return_value = document
     snapshot.reference = Mock()
     data.db = Mock()
     data.db.collection.return_value.stream.return_value = [snapshot]
@@ -36,13 +39,16 @@ def test_started_assignment_lists_assistant_and_keeps_primary_visible():
     rows = data.list_input_assignments()
 
     assert len(rows) == 1 and rows[0]['started'] is True
-    assert [person['role'] for person in rows[0]['participants']] == ['primary', 'assistant']
+    assert [person['role'] for person in rows[0]['participants']] == ['primary', role]
 
 
-def test_started_assignment_releases_only_assistant_without_clearing_input(monkeypatch):
+@pytest.mark.parametrize('role', ['assistant', 'manager'])
+def test_started_assignment_releases_secondary_role_without_clearing_input(monkeypatch, role):
     from backend.api.api_match_input import _draft_recorders
 
     original = draft_data()
+    original['participants']['assistant']['role'] = role
+    original['setup'] = {'formationKey': '4-3-3', 'lineup': [{'playerId': 'player-1'}]}
     snapshot = Mock(exists=True)
     snapshot.to_dict.return_value = deepcopy(original)
     reference = Mock()
@@ -61,12 +67,20 @@ def test_started_assignment_releases_only_assistant_without_clearing_input(monke
     assert result['participants'] == {'primary': original['participants']['primary']}
     assert result['payload'] == original['payload']
     assert result['clientState'] == original['clientState']
+    assert result['setup'] == original['setup']
     assert result['revision'] == original['revision']
     assert 'assistant' not in _draft_recorders(result)[0]
     assert set(transaction.update.call_args.args[1]) == {'participants', 'primaryUid', 'updatedAt', 'updatedBy'}
     with pytest.raises(BackendError) as error:
         data.release_input_assignment('match-1', 'H', user_id='primary', released_by='admin')
     assert error.value.code == 'assignment_started'
+    # A secondary role must not bypass protection when it owns the primary seat.
+    snapshot.to_dict.return_value = {**deepcopy(original), 'primaryUid': 'assistant'}
+    transaction.reset_mock()
+    with pytest.raises(BackendError) as error:
+        data.release_input_assignment('match-1', 'H', user_id='assistant', released_by='admin')
+    assert error.value.code == 'assignment_started'
+    transaction.update.assert_not_called()
 
 
 def test_analyst_dashboard_excludes_management_account(monkeypatch):
@@ -100,14 +114,15 @@ def test_analyst_dashboard_excludes_management_account(monkeypatch):
     assert dashboard['analysts'][0]['teamInputs'] == 1
 
 
-def test_final_assignment_lists_raw_without_draft():
+@pytest.mark.parametrize('rank, role', [('sub', 'assistant'), ('manager', 'manager')])
+def test_final_assignment_lists_raw_without_draft(rank, role):
     data = object.__new__(JpdDidData)
     snapshot = Mock(id='H')
     snapshot.reference.parent.parent.id = 'match-1'
     snapshot.reference.parent.parent.parent.id = 'matches'
     snapshot.to_dict.return_value = {'status': 'final', 'recorders': {
         'primary': {'rank': 'main', 'name': '주 분석관'},
-        'assistant': {'rank': 'sub', 'name': '부 분석관'},
+        'assistant': {'rank': rank, 'name': '배정 인원'},
     }}
     data.db = Mock()
     data.db.collection.return_value.stream.return_value = []
@@ -115,11 +130,11 @@ def test_final_assignment_lists_raw_without_draft():
     data.get_documents_by_ids = lambda collection, ids: {'match-1': {'homeTeamId': 'home', 'awayTeamId': 'away'}} if collection == 'matches' else {}
     rows = data.list_input_assignments()
     assert len(rows) == 1 and rows[0]['completed'] is True
-    assert [entry['role'] for entry in rows[0]['participants']] == ['primary', 'assistant']
+    assert [entry['role'] for entry in rows[0]['participants']] == ['primary', role]
 
 
 @pytest.mark.parametrize('rank', ['sub', 'main', 'manager'])
-def test_final_release_changes_only_assistant_roster(monkeypatch, rank):
+def test_final_release_changes_only_secondary_roster(monkeypatch, rank):
     data = object.__new__(JpdDidData)
     data.db = Mock()
     draft = data.db.collection.return_value.document.return_value
@@ -132,7 +147,7 @@ def test_final_release_changes_only_assistant_roster(monkeypatch, rank):
     data._input_summary_reference = Mock()
     data._input_summary_reference.return_value.get.return_value.to_dict.return_value = {'score': {'home': 2, 'away': 1}}
     monkeypatch.setattr(store.firestore, 'transactional', lambda function: function)
-    if rank != 'sub':
+    if rank not in {'sub', 'manager'}:
         with pytest.raises(BackendError) as error:
             data.release_input_assignment('match-1', 'H', user_id='assistant', released_by='admin')
         assert error.value.code == 'assignment_started'

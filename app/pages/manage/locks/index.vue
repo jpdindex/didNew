@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 경기 배정 변경 — 세팅 저장으로 잡힌 분석관 배정(inputDrafts.participants)을
 // 해제한다. 예전에는 다른 경기를 맡아야 할 때 Firestore 에서 직접 지웠다.
-// 시작된 경기에서는 부 분석관만 해제한다. 시작 전 주 분석관을 해제하면
+// 시작된 경기에서는 부 분석관·매니저를 해제한다. 시작 전 주 분석관을 해제하면
 // 그 팀(홈/원정)의 부 분석관·매니저까지 모두 비운다.
 // TODO: 관리 화면 권한 정책이 확정되면 이 화면에도 별도 관리자 접근 제어를 둔다.
 
@@ -54,7 +54,12 @@ async function load() {
   }
 }
 
+function canRelease(item: Assignment, participant: Assignment['participants'][number]) {
+  return !item.started || (['assistant', 'manager'].includes(participant.role) && participant.uid !== item.primaryUid)
+}
+
 function askRelease(item: Assignment, participant: Assignment['participants'][number]) {
+  if (!canRelease(item, participant)) return
   // 주 분석관을 해제하면 같은 팀 배정이 모두 비므로 함께 풀리는 사람을 미리 보여준다.
   const others = participant.role === 'primary' ? item.participants.filter(p => p.uid !== participant.uid) : []
   pendingRelease.value = { item, participant, others }
@@ -79,7 +84,7 @@ async function release(item: Assignment, participant: Assignment['participants']
   } catch (cause) {
     const code = (cause as { code?: string }).code
     error.value = code === 'assignment_started'
-      ? '입력이 시작된 경기에서는 부 분석관만 해제할 수 있습니다.'
+      ? '입력이 시작된 경기에서는 부 분석관과 매니저만 해제할 수 있습니다.'
       : cause instanceof Error ? cause.message : '배정 해제에 실패했습니다.'
     await load()
   } finally {
@@ -106,7 +111,7 @@ onMounted(load)
 
       <div class="toolbar">
         <input v-model="keyword" class="search" type="search" placeholder="팀·분석관·리그·라운드(예: 9R)로 검색">
-        <p class="hint">진행 중이거나 종료된 경기는 부 분석관만 해제할 수 있습니다. 시작 전 주 분석관을 해제하면 같은 팀 배정이 모두 해제됩니다.</p>
+        <p class="hint">진행 중이거나 종료된 경기는 부 분석관과 매니저를 해제할 수 있습니다. 시작 전 주 분석관을 해제하면 같은 팀 배정이 모두 해제됩니다.</p>
       </div>
 
       <p v-if="error" class="error">{{ error }}</p>
@@ -129,7 +134,7 @@ onMounted(load)
             <div v-for="participant in item.participants" :key="participant.uid" class="person">
               <span class="role" :class="participant.role">{{ roleLabels[participant.role] ?? participant.role }}</span>
               <span class="name">{{ participant.name }}</span>
-              <button v-if="!item.started || participant.role === 'assistant'"
+              <button v-if="canRelease(item, participant)"
                 class="releaseBtn"
                 :disabled="releasingKey !== null"
                 @click="askRelease(item, participant)"
