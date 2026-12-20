@@ -1,5 +1,20 @@
 # DID → AIfootballX 데이터 매핑
 
+## matches 선택 범위와 경기 번호 검증
+
+`matches`는 시즌 전체 경기 목록을 번호 배정·기존 업로드 대조에 사용하되,
+선택 범위 밖 경기의 문서 수정 시각이나 상태·점수·날짜 변경만으로 전송을 차단하지 않는다.
+시즌 전체 목록의 문서 ID 및 `seasonId`, `leagueId`, `round`, `homeTeamId`, `awayTeamId`를
+비교하므로 경기 추가·삭제·ID 교체, 라운드 이동, 홈/원정 팀 변경은 계속 차단한다.
+
+선택한 경기 헤더는 데이터와 같은 조회에서 얻은 전체 문서 버전을 저장한다.
+선택 경기의 헤더·RAW·KPI·평점 변경 검증과 목적지 변경 검증은 유지한다.
+라운드별 검증 자료를 합칠 때도 동일 기준을 사용한다. `all`의 집계 단계는 별도의
+전체 버전 검증을 유지하며, 집계에 실제로 필요한 범위 밖 데이터 변경은 검증 대상이다.
+
+검증 정책은 `progressive-default-slot-aggregation-v37-scoped-match-freshness`로 갱신한다.
+배포 후 새 전송 요청을 생성해야 하며, 이전 미리보기·실패 전송 자료는 재사용하지 않는다.
+
 ## TACTIC 원본 기록 연결 — 2026-12-17
 
 경기 상세 전송은 TACTIC에 `DID_RECORD_PATH`를 저장한다.
@@ -21,7 +36,7 @@
 한 번 저장된다. 이후에는 같은 원본 기록 ID의 변경값만 기존 문서에 반영한다.
 원본을 삭제하거나 새 문서 ID로 재생성한 경우는 별도 기록으로 처리하며, 기존 문서를
 자동 삭제하지 않는다. KPI·평점·선수 계약 및 원본/목적지 동시 변경 검증도 유지한다.
-검증 정책은 `progressive-default-slot-aggregation-v36-tactic-result-change`이며,
+TACTIC 연결 보완 당시 검증 정책은 `progressive-default-slot-aggregation-v36-tactic-result-change`였으며,
 이전 정책의 미리보기와 전송 재시도는 재사용하지 않는다.
 
 ## GOALX 사용 발·중앙 궤적 — 2026-12-04

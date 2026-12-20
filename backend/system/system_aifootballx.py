@@ -2502,6 +2502,8 @@ def fail(message, code='aifootballx_validation_failed'):
 
 
 class SourceCapture:
+    MATCH_FIXTURE_FIELDS = ('seasonId', 'leagueId', 'round', 'homeTeamId', 'awayTeamId')
+
     def __init__(self, did, target):
         self.did, self.target = did, target
         if did.project != 'jpd-did' or target.project != 'aifootballx':
@@ -2548,9 +2550,11 @@ class SourceCapture:
             q = q.where(filter=FieldFilter(field, op, value))
         return q
 
-    def rows(self, client, path, filters=(), *, source=False, bound=20000, season_range=None, guard_target=False):
+    def rows(self, client, path, filters=(), *, source=False, bound=20000, season_range=None, guard_target=False,
+             guard_fields=None, version_filter=None):
         guard = {'path': path, 'filters': list(filters), 'bound': bound, 'versions': {},
                  **({'season_range': season_range} if season_range else {}),
+                 **({'fields': list(guard_fields)} if guard_fields else {}),
                  **({'database': 'target'} if guard_target else {})}
         rows = []
         snapshots = self.query(client, path, filters).limit(bound + 1).stream(timeout=60, retry=None)
@@ -2562,7 +2566,12 @@ class SourceCapture:
                 if not versions:
                     continue
                 guard['versions'].update(versions)
-            rows.append({'id': snapshot.id, 'data': encode(snapshot.to_dict())})
+            row = {'id': snapshot.id, 'data': encode(snapshot.to_dict())}
+            if version_filter is not None and version_filter(row):
+                # Keep the selected document's version from the same read as
+                # its payload; a second read could accept a newer, unused body.
+                self.documents[snapshot.reference.path] = self.version(snapshot)
+            rows.append(row)
         if source or guard_target:
             self.queries.append(guard)
         return rows
@@ -2588,7 +2597,11 @@ class SourceCapture:
                         or re.sub(r'\D','',value.get('to') or '99999999')<start):
                     continue
             key = snap.reference.path if guard.get('group') else snap.id
-            result[key] = None if guard.get('membership_only') else SourceCapture.version(snap)
+            if guard.get('fields'):
+                data = snap.to_dict()
+                result[key] = fingerprint({field: encode(data.get(field)) for field in guard['fields']})
+            else:
+                result[key] = None if guard.get('membership_only') else SourceCapture.version(snap)
         return result
 
     def team_contracts(self, team_ids, start, end):
@@ -2670,7 +2683,10 @@ class SourceCapture:
                 for field,op,value in guard.get('filters',[]): query=query.where(filter=FieldFilter(field,op,value))
             # Version/membership checks need no full RAW/player payloads.
             if hasattr(query,'select'):
-                query=query.select(['from','to'] if guard.get('season_range') else [])
+                fields = list(guard.get('fields', []))
+                if guard.get('season_range'):
+                    fields = list(dict.fromkeys([*fields, 'from', 'to']))
+                query=query.select(fields)
             snaps = list(query.limit(guard['bound'] + 1).stream(timeout=60, retry=None))
             actual = self.guard_versions(snaps,guard)
             if actual != guard['versions']:
@@ -2775,10 +2791,18 @@ class SourceCapture:
         from google.cloud.firestore_v1.field_path import FieldPath
         self.report_progress(0)
         season_id, season = scope['seasonId'], season_label(scope['seasonId'])
-        all_matches = self.rows(self.did, 'matches', [('seasonId', '==', season_id), ('leagueId', '==', 'EPL')], source=True, bound=2000)
-        selected = [r for r in all_matches if (not scope.get('matchId') or r['id'] == scope['matchId'])
-                    and (scope.get('roundFrom') is None or r['data']['round'] >= scope['roundFrom'])
-                    and (scope.get('roundTo') is None or r['data']['round'] <= scope['roundTo'])]
+        def in_scope(row):
+            return ((not scope.get('matchId') or row['id'] == scope['matchId'])
+                    and (scope.get('roundFrom') is None or row['data']['round'] >= scope['roundFrom'])
+                    and (scope.get('roundTo') is None or row['data']['round'] <= scope['roundTo']))
+
+        # The whole schedule reserves fixture identities and Match slots. Only
+        # selected headers supply detail payloads; unrelated edits must not
+        # invalidate the preview merely by advancing a document update time.
+        all_matches = self.rows(self.did, 'matches', [('seasonId', '==', season_id), ('leagueId', '==', 'EPL')],
+                                source=True, bound=2000, guard_fields=self.MATCH_FIXTURE_FIELDS,
+                                version_filter=in_scope)
+        selected = [r for r in all_matches if in_scope(r)]
         if not selected:
             fail('No DID matches in this scope')
         self.report_progress(5)
@@ -4204,7 +4228,7 @@ def generate_masters(evidence, fixtures, aggregate_items, slots, setup, mode, *,
     return report
 
 
-VALIDATION_POLICY = 'progressive-default-slot-aggregation-v36-tactic-result-change'
+VALIDATION_POLICY = 'progressive-default-slot-aggregation-v37-scoped-match-freshness'
 
 
 def dump(value):
@@ -4222,9 +4246,15 @@ def merge_guards(previous, current):
         if path in documents and documents[path] != version:
             fail('DID source changed between preview chunks', 'aifootballx_source_changed')
         documents[path] = version
-    queries = {fingerprint([g.get('database', 'did'),g.get('path'),g.get('group'),g.get('filters',[])]): g for g in previous['queries']}
+    def query_key(guard):
+        # A schedule projection and an aggregate's full-version read are
+        # different dependencies even when they query the same collection.
+        return fingerprint([guard.get('database', 'did'), guard.get('path'), guard.get('group'),
+                            guard.get('filters', []), guard.get('fields')])
+
+    queries = {query_key(g): g for g in previous['queries']}
     for guard in current['queries']:
-        key = fingerprint([guard.get('database', 'did'),guard.get('path'),guard.get('group'),guard.get('filters',[])])
+        key = query_key(guard)
         # Persisted JSON turns filter tuples into lists; compare their canonical
         # representation while still checking every version and query option.
         if key in queries and dump(queries[key]) != dump(guard):
