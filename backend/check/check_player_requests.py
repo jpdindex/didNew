@@ -79,9 +79,13 @@ class Collection:
         return Collection(self.db, self.path, predicate)
 
     def order_by(self, field, direction):
-        assert field == '__name__' and direction == 'DESCENDING'
-        self.descending = True
+        assert field == '__name__' and direction == 'ASCENDING'
         return self
+
+    def limit_to_last(self, count):
+        limited = Collection(self.db, self.path, self.predicate)
+        limited.last_count = count
+        return limited
 
     def select(self, fields):
         assert fields == []
@@ -90,12 +94,13 @@ class Collection:
     def stream(self, transaction=None):
         if transaction:
             assert not transaction.writes
-        entries = list(self.db.documents.items())
-        if getattr(self, 'descending', False):
-            entries.sort(reverse=True)
+        entries = sorted((path, value) for path, value in self.db.documents.items()
+                         if path.rsplit('/', 1)[0] == self.path
+                         and (not self.predicate or self.predicate({**value, '__id__': path.rsplit('/', 1)[-1]})))
+        if hasattr(self, 'last_count'):
+            entries = entries[-self.last_count:]
         for path, value in entries:
-            if path.rsplit('/', 1)[0] == self.path and (not self.predicate or self.predicate({**value, '__id__': path.rsplit('/', 1)[-1]})):
-                yield Snapshot(Reference(self.db, path), value)
+            yield Snapshot(Reference(self.db, path), value)
 
 
 class Transaction:
@@ -488,6 +493,15 @@ def test_approval_and_direct_registration_share_latest_numeric_id_and_atomic_lin
     next_player = direct_payload(payload, 'next-manual', name='Third', nameFull='Third')
     assert service.create_player(next_player, manager)['playerId'] == '0000000501'
     assert db.documents['playerRegistrationState/numbering']['lastAssigned'] == 501
+
+
+def test_numeric_allocation_finds_older_id_when_tail_has_only_legacy_names(db):
+    db.documents['players/0000000042'] = {'name': 'Numeric player'}
+    for number in range(105):
+        db.documents[f'players/8legacy-{number:03d}'] = {'name': 'Legacy player'}
+    player_id, _, number = registration.reserve_player_id(db, db.transaction())
+    assert player_id == '0000000043'
+    assert number == 43
 
 
 def test_existing_player_link_does_not_allocate_or_rename_id(db, payload):

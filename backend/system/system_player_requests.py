@@ -197,12 +197,19 @@ def reserve_player_id(db, tx):
     latest = int(counter.get('lastAssigned') or 0)
     players = db.collection('players')
     query = players.where(filter=FieldFilter('__name__', '<=', players.document('9999999999')))
-    query = query.order_by('__name__', direction='DESCENDING').select([])
-    for snapshot in query.stream(transaction=tx):
-        if re.fullmatch(r'[0-9]{1,10}', snapshot.id):
-            latest = max(latest, int(snapshot.id))
-            if len(snapshot.id) == 10:
-                break
+    query = query.order_by('__name__', direction='ASCENDING').select([])
+    # Firestore does not provide a descending __name__ index by default. Read
+    # the tail of its ascending index instead of requiring an extra index for
+    # every new player approval. Non-numeric legacy IDs may sort after the
+    # numeric IDs; scan the full ID-only query if the tail contains none.
+    tail = list(query.limit_to_last(100).stream(transaction=tx))
+    numeric_ids = [int(snapshot.id) for snapshot in tail if re.fullmatch(r'[0-9]{1,10}', snapshot.id)]
+    if numeric_ids:
+        latest = max(latest, max(numeric_ids))
+    else:
+        for snapshot in query.stream(transaction=tx):
+            if re.fullmatch(r'[0-9]{1,10}', snapshot.id):
+                latest = max(latest, int(snapshot.id))
     if latest >= 9999999999:
         raise BackendError('선수 번호 범위를 초과했습니다.', 409, 'player_id_exhausted')
     return f'{latest + 1:010d}', state, latest + 1
