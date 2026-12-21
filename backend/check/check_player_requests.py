@@ -71,21 +71,18 @@ class Collection:
 
     def where(self, filter):
         if filter.field_path == '__name__':
-            predicate = lambda d: d['__id__'] <= filter.value.id
+            assert filter.op_string in {'>', '<='}
+            predicate = (lambda d: d['__id__'] > filter.value.id) if filter.op_string == '>' else (lambda d: d['__id__'] <= filter.value.id)
         elif filter.op_string == 'array_contains':
             predicate = lambda d: filter.value in (d.get(filter.field_path) or [])
         else:
             predicate = lambda d: (d.get(filter.field_path) in filter.value) if filter.op_string == 'in' else d.get(filter.field_path) == filter.value
-        return Collection(self.db, self.path, predicate)
+        previous = self.predicate
+        return Collection(self.db, self.path, lambda d: (previous is None or previous(d)) and predicate(d))
 
     def order_by(self, field, direction):
         assert field == '__name__' and direction == 'ASCENDING'
         return self
-
-    def limit_to_last(self, count):
-        limited = Collection(self.db, self.path, self.predicate)
-        limited.last_count = count
-        return limited
 
     def select(self, fields):
         assert fields == []
@@ -97,8 +94,6 @@ class Collection:
         entries = sorted((path, value) for path, value in self.db.documents.items()
                          if path.rsplit('/', 1)[0] == self.path
                          and (not self.predicate or self.predicate({**value, '__id__': path.rsplit('/', 1)[-1]})))
-        if hasattr(self, 'last_count'):
-            entries = entries[-self.last_count:]
         for path, value in entries:
             yield Snapshot(Reference(self.db, path), value)
 
@@ -495,7 +490,7 @@ def test_approval_and_direct_registration_share_latest_numeric_id_and_atomic_lin
     assert db.documents['playerRegistrationState/numbering']['lastAssigned'] == 501
 
 
-def test_numeric_allocation_finds_older_id_when_tail_has_only_legacy_names(db):
+def test_numeric_allocation_ignores_legacy_names_above_counter(db):
     db.documents['players/0000000042'] = {'name': 'Numeric player'}
     for number in range(105):
         db.documents[f'players/8legacy-{number:03d}'] = {'name': 'Legacy player'}
