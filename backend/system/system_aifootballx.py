@@ -2702,10 +2702,13 @@ class SourceCapture:
                     path = guard['path'] + '/' + ident
                     expected = outputs.get(path)
                     if ident not in actual or expected is None:
-                        fail('SQL/destination source changed; create a new preview', 'aifootballx_source_changed')
+                        detail = 'missing document' if ident not in actual else 'unplanned document change'
+                        fail(f'SQL/destination source changed ({path}: {detail}); create a new preview',
+                             'aifootballx_source_changed')
                     snap = client.document(path).get(timeout=30, retry=None)
                     if not snap.exists or fingerprint(encode(snap.to_dict())) != expected:
-                        fail('SQL/destination source changed; create a new preview', 'aifootballx_source_changed')
+                        fail(f'SQL/destination source changed ({path}: stored payload differs); create a new preview',
+                             'aifootballx_source_changed')
 
         paths = list(guards['documents'])
         checks = [(check_documents, paths[start:start + 100]) for start in range(0, len(paths), 100)]
@@ -4228,7 +4231,7 @@ def generate_masters(evidence, fixtures, aggregate_items, slots, setup, mode, *,
     return report
 
 
-VALIDATION_POLICY = 'progressive-default-slot-aggregation-v37-scoped-match-freshness'
+VALIDATION_POLICY = 'progressive-default-slot-aggregation-v38-stored-output-freshness'
 
 
 def dump(value):
@@ -4511,7 +4514,13 @@ class JobStore:
                 digest.update(row['payload'].encode()); digest.update(b'\n')
                 doc = json.loads(row['payload'])
                 if doc['collection'] in guarded:
-                    target_outputs[doc['collection'] + '/' + doc['document_id']] = fingerprint(doc['data'])
+                    baseline = ({field: expected['value'] for field, expected in doc['baseline'].items()
+                                 if expected['exists']} if doc['existed'] else None)
+                    # The writer retains unchanged values in their original
+                    # Firestore types. Hash that same representation: 787 and
+                    # 787.0 compare equal but have different JSON fingerprints.
+                    stored = preserved_firestore_fields(doc['data'], baseline)
+                    target_outputs[doc['collection'] + '/' + doc['document_id']] = fingerprint(encode(stored))
         if guarded:
             job['meta']['guards']['target_outputs'] = target_outputs
         source.assert_fresh(job['meta']['guards'])
@@ -4577,15 +4586,19 @@ def decide_merge(doc, current):
     return True
 
 
-def firestore_payload(doc, current):
+def preserved_firestore_fields(data, current):
     """Keep unchanged destination values in their original Firestore types.
 
     Preview JSON encodes timestamps as strings. Reuse the transaction's raw
     value when unchanged, so preserving metadata never converts its type.
     """
-    payload = {field: deepcopy(current[field])
+    return {field: deepcopy(current[field])
             if current is not None and field in current and encode(current[field]) == value else deepcopy(value)
-            for field, value in doc['data'].items()}
+            for field, value in data.items()}
+
+
+def firestore_payload(doc, current):
+    payload = preserved_firestore_fields(doc['data'], current)
     if doc['collection'] == 'goalx':
         from google.cloud import firestore
         payload['publishedAt'] = firestore.SERVER_TIMESTAMP

@@ -995,6 +995,79 @@ def test_sql_source_guards_reject_changes_and_only_accept_own_exact_outputs():
     with pytest.raises(BackendError): source.assert_fresh(guards)
 
 
+@pytest.mark.parametrize('batch', [False, True])
+@pytest.mark.parametrize('existed', [False, True])
+def test_saved_output_guard_accepts_writer_preserved_numeric_types(tmp_path, monkeypatch, batch, existed):
+    from firebase_admin import firestore
+    monkeypatch.setattr(firestore, 'transactional', lambda fn: fn)
+    path = 'TACTIC/legacy'
+    old = {'uid': 'legacy', 'gm_id': 'match', 'gr_pos_x': 787, 'gr_pos_y': 40,
+           'manual': {'number': 1, 'series': [2, 0.0]},
+           'createdAt': datetime(2025, 1, 1, tzinfo=timezone.utc)}
+    planned = {**delivery.encode(old), 'gr_pos_x': 787.0, 'gr_pos_y': 40.0,
+               'manual': {'number': 1.0, 'series': [2.0, 0]},
+               'DID_RECORD_PATH': 'matches/match/recordings/H/records/raw'}
+    state = {path: deepcopy(old)} if existed else {}
+    versions = {path: 'v1'} if existed else {}
+
+    class Ref:
+        def __init__(self, path): self.path = path
+        def document(self, ident): return Ref(self.path + '/' + ident)
+        def get(self, **kwargs):
+            return SimpleNamespace(id=self.path.rsplit('/', 1)[-1], reference=self,
+                exists=self.path in state, to_dict=lambda: deepcopy(state.get(self.path)),
+                update_time=SimpleNamespace(isoformat=lambda: versions.get(self.path)))
+        def select(self, fields): return self
+        def limit(self, limit): return self
+        def stream(self, **kwargs):
+            return iter(Ref(p).get() for p in state if p.rpartition('/')[0] == self.path)
+
+    class Transaction:
+        def set(self, ref, data, merge=False):
+            assert merge is False
+            state[ref.path] = deepcopy(data)
+            versions[ref.path] = 'v2'
+
+    client = SimpleNamespace(project='aifootballx', collection=lambda name: Ref(name),
+        document=lambda p: Ref(p), transaction=Transaction,
+        get_all=lambda refs, **kwargs: [ref.get() for ref in refs])
+    source = delivery.SourceCapture(SimpleNamespace(project='jpd-did'), client)
+    guards = {'documents': {}, 'queries': [{'database': 'target', 'path': 'TACTIC',
+        'filters': [], 'bound': 10, 'versions': {'legacy': 'v1'} if existed else {}}]}
+    doc = {'collection': 'TACTIC', 'document_id': 'legacy', 'data': planned,
+           'existed': existed, 'baseline': delivery.replacement_baseline(planned, delivery.encode(old) if existed else None)}
+    store = delivery.JobStore(tmp_path)
+    preview_id, _ = store.create('preview', {'mode': 'matches', 'seasonId': '20252026'}, 'operator')
+    store.save_preview(preview_id, {'documents': [doc], 'validation_passed': True,
+        'errors': [], 'checks': [], 'summary': {'matches': 1, 'documents': 1}}, guards)
+    store.finalize_preview(preview_id, 'operator', source)
+    saved = store.job(preview_id, 'operator')['meta']['guards']
+
+    writer = delivery.FirestoreWriter(client)
+    if batch:
+        assert writer.send_many([doc], preview_id) == ['success']
+    else:
+        assert writer.send(doc, preview_id) == 'success'
+    assert delivery.encode(state[path]) == planned
+    if existed:
+        assert type(state[path]['gr_pos_x']) is int
+        assert type(state[path]['manual']['series'][0]) is int
+        assert state[path]['createdAt'] is not None and isinstance(state[path]['createdAt'], datetime)
+        assert delivery.fingerprint(delivery.encode(state[path])) != delivery.fingerprint(planned)
+    source.assert_fresh(saved)
+
+    for field, value in [('gr_pos_x', 788), ('uid', 'different'), ('manual', {'unexpected': True})]:
+        committed = deepcopy(state[path])
+        state[path][field] = value
+        with pytest.raises(BackendError, match='SQL/destination source changed'):
+            source.assert_fresh(saved)
+        state[path] = committed
+    if existed:
+        del state[path]
+        with pytest.raises(BackendError, match='SQL/destination source changed'):
+            source.assert_fresh(saved)
+
+
 def test_firestore_writer_preflight_checks_real_baseline_without_writing():
     row = document('one')
     state = {'exists': True, 'data': {'m_id': 999, 'uid': 'one'}}
