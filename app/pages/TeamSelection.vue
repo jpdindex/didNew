@@ -585,6 +585,7 @@ function applyCurrentMatchSquads(squads: { home: MatchSquadPlayer[]; away: Match
 type SortKey = 'position' | 'number' | 'name'
 const sortKey = ref<SortKey>('position')
 const POS_ORDER: Record<string, number> = { GK: 0, FW: 1, MF: 2, DF: 3 }
+const jerseyOrder = (no: string) => /^\d+$/.test(no.trim()) ? Number(no) : Number.MAX_SAFE_INTEGER
 
 // 선수 그리드: 7열, 행 수는 선수 수에 맞춰(최소 6행) 빈칸 행이 남지 않게 해 카드 세로를 확보한다.
 const PLAYER_GRID_COLS = 7
@@ -599,8 +600,10 @@ const sortedPlayers = computed(() => {
   if (sortKey.value === 'name') {
     return list.sort((a, b) => a.p.name.localeCompare(b.p.name))
   }
-  // 포지션: GK → FW → MF → DF. 같은 포지션 안에서는 원래 순서를 유지한다(안정 정렬).
-  return list.sort((a, b) => (POS_ORDER[a.p.pos ?? ''] ?? 9) - (POS_ORDER[b.p.pos ?? ''] ?? 9))
+  // 포지션: GK → FW → MF → DF. 같은 포지션에서는 등번호 숫자순, 번호가 없으면 뒤로 보낸다.
+  return list.sort((a, b) =>
+    (POS_ORDER[a.p.pos ?? ''] ?? 9) - (POS_ORDER[b.p.pos ?? ''] ?? 9)
+    || jerseyOrder(a.p.no) - jerseyOrder(b.p.no))
 })
 
 // ---- 포메이션 ----

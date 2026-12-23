@@ -468,8 +468,7 @@ function matchHasMine(match: MatchItem) {
   return teamIsMine(match, 'home') || teamIsMine(match, 'away')
 }
 
-// 분석관은 실제로 있는 사람만 Main → Sub → Manager 순서로 위에서부터 쌓는다. 자리를 미리 잡아 두지 않는다.
-// 한 카드의 두 팀 상자는 사람이 더 많은 쪽 높이에 맞춰지고, 적은 쪽은 아래가 비어 보인다.
+// 분석관은 실제로 있는 사람만 Main → Sub → Manager 순서로 보여준다. 여러 명이면 화면에서 가로로 배치한다.
 type AnalystRow = { key: string; label: 'Main' | 'Sub' | 'Manager'; participant: { uid: string; role?: string; name?: string } }
 function analystRows(summary: CollaborationSummary): AnalystRow[] {
   const participants = summary.participants || []
@@ -745,20 +744,21 @@ function onCancel() {
                   type="button"
                   @click.stop="selectTeam(m.id, side)"
                 >
+                  <div class="teamStatus" :class="`teamStatus-${teamStatusTone(m.inputStatus[side === 'home' ? 'H' : 'A'])}`">
+                    {{ teamAnalysisLabel(m.inputStatus[side === 'home' ? 'H' : 'A']) }}
+                  </div>
                   <div class="teamHead">
                     <span v-if="crestState(m[side]) === 'loading'" class="teamCrest crestSkeleton" aria-hidden="true" />
                     <img v-else-if="crestState(m[side]) !== 'none'" class="teamCrest" :src="crestState(m[side])" alt="" @error="hideCrest(m[side].teamId)">
                     <div class="team">{{ m[side].name }}</div>
-                    <div class="teamStatus" :class="`teamStatus-${teamStatusTone(m.inputStatus[side === 'home' ? 'H' : 'A'])}`">
-                      {{ teamAnalysisLabel(m.inputStatus[side === 'home' ? 'H' : 'A']) }}
-                    </div>
                   </div>
-                  <div class="analystLine" :aria-label="side === 'home' ? '홈팀 분석관' : '원정팀 분석관'">
+                  <div class="analystLine" :class="`analystLine-${Math.min(analystRows(teamCollaboration(m, side)).length, 3)}`" :aria-label="side === 'home' ? '홈팀 분석관' : '원정팀 분석관'">
                     <span
                       v-for="row in analystRows(teamCollaboration(m, side))"
                       :key="row.key"
                       class="analyst"
                       :class="{ me: isMe(row.participant), isMain: row.label === 'Main' }"
+                      :title="`${row.label}: ${(row.participant.name || row.participant.uid).split('@')[0]}`"
                     >
                       <span class="analystRole" :class="`role-${row.label.toLowerCase()}`"><span class="roleBadge">{{ row.label }}</span></span>
                       <span class="analystName">{{ (row.participant.name || row.participant.uid).split('@')[0] }}</span>
@@ -1045,9 +1045,9 @@ function onCancel() {
   border: 1px solid rgba(0,217,255,0.44);
   box-shadow: inset 0 0 0 1px rgba(0,217,255,0.04);
 }
-/* 양 팀 모두 final이면 완료 경기의 테두리만 의도적으로 흐리게 한다. */
+/* 완료 경기는 기본 카드 테두리로 표시한다. */
 .matchRow.match-complete {
-  border-color: rgba(255,255,255,0.10);
+  border-color: rgba(255,255,255,.10);
   box-shadow: none;
 }
 .matchRow:active { background: #2c2d30; }
@@ -1082,9 +1082,9 @@ function onCancel() {
   min-width: 0;
   display: grid;
   align-content: start;
-  gap: 10px;
+  gap: 4px;
   min-height: 96px;
-  padding: 14px 16px;
+  padding: 10px 16px;
   border: 1px solid rgba(255,255,255,.10);
   border-radius: 8px;
   background: rgba(255,255,255,.03);
@@ -1108,9 +1108,9 @@ function onCancel() {
 .teamHome { text-align: right; justify-items: end; background: linear-gradient(90deg, rgba(255,255,255,.02), rgba(96,150,200,.12)); }
 .teamAway { text-align: left; justify-items: start; background: linear-gradient(270deg, rgba(255,255,255,.02), rgba(96,150,200,.12)); }
 
-.teamHead { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; max-width: 100%; }
-.teamHome .teamHead { flex-direction: row-reverse; }
-.teamCrest { width: 26px; height: 30px; flex: none; object-fit: contain; }
+.teamHead { display: grid; grid-template-columns: 26px minmax(0, 1fr); grid-template-areas: 'crest team'; align-items: center; gap: 8px; width: 100%; min-width: 0; min-height: 30px; }
+.teamHome .teamHead { grid-template-columns: minmax(0, 1fr) 26px; grid-template-areas: 'team crest'; }
+.teamCrest { grid-area: crest; width: 26px; height: 30px; object-fit: contain; }
 /* 엠블럼을 읽는 동안 방패 모양 자리에 빛이 지나가는 스켈레톤 */
 .crestSkeleton {
   border-radius: 45% 45% 55% 55%;
@@ -1120,26 +1120,38 @@ function onCancel() {
 @keyframes crestShimmer { from { background-position: 100% 0; } to { background-position: 0 0; } }
 @media (prefers-reduced-motion: reduce) { .crestSkeleton { animation: none; } }
 .team {
+  grid-area: team;
   min-width: 0;
+  width: 100%;
   color: #fff;
   font-size: 21px;
   font-weight: 800;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  line-height: 1.2;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
 }
+.teamHome .team { text-align: right; }
 .teamChoice.chosen .team { color: #fff; }
-.teamStatus { flex: none; padding: 5px 9px; border-radius: 4px; font-size: 13px; line-height: 1.1; white-space: nowrap; font-weight: 800; }
+.teamStatus { padding: 5px 9px; border-radius: 4px; font-size: 13px; line-height: 1.1; white-space: nowrap; font-weight: 800; }
+.teamHome .teamStatus { justify-self: end; }
+.teamAway .teamStatus { justify-self: start; }
 .teamStatus-waiting { background: rgba(255,255,255,.06); color: rgba(255,255,255,.5); }
 .teamStatus-live { background: rgba(110,170,185,.12); color: #7eadb8; }
 .teamStatus-done { background: rgba(120,175,140,.12); color: #84ab92; }
 
 .analystLine { display: flex; flex-direction: column; flex-wrap: nowrap; gap: 3px; width: 100%; min-width: 0; align-items: stretch; }
+.analystLine-2, .analystLine-3 { display: grid; }
+.analystLine-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.analystLine-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .analyst { box-sizing: border-box; display: flex; align-items: center; gap: 12px; min-width: 0; padding: 7px 12px; border-radius: 4px; background: rgba(255,255,255,.03); font-size: 14px; line-height: 20px; }
 .teamHome .analyst { flex-direction: row-reverse; }
 .teamHome .analystName { text-align: right; }
 .teamHome .analystRole { justify-content: flex-end; }
 .analystRole { flex: none; width: 84px; display: flex; align-items: center; }
+.analystLine-2 .analyst, .analystLine-3 .analyst { flex-direction: column; justify-content: center; gap: 2px; padding: 4px 3px; }
+.analystLine-2 .analystRole, .analystLine-3 .analystRole { width: auto; justify-content: center; }
+.analystLine-2 .analystName, .analystLine-3 .analystName { flex: none; width: 100%; text-align: center; font-size: 12px; line-height: 16px; }
+.analystLine-2 .roleBadge, .analystLine-3 .roleBadge { padding: 1px 5px; font-size: 10px; }
 /* 역할 뱃지: 모양으로 구분한다 — Main은 채움, Sub는 테두리, Manager는 회청색 채움. 색은 늘리지 않는다. */
 .roleBadge { padding: 2px 9px; border-radius: 3px; font-size: 11px; font-weight: 800; letter-spacing: .06em; line-height: 16px; text-transform: uppercase; }
 .role-main .roleBadge { background: rgba(255,255,255,.07); color: rgba(255,255,255,.52); }
