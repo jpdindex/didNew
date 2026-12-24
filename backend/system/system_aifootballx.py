@@ -11,7 +11,7 @@ import logging
 import sqlite3
 import time
 from datetime import datetime, timezone
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from hashlib import sha256
 from typing import Any
 from backend.system.system_kpi_rules import (
@@ -862,8 +862,9 @@ def build_preview(evidence: dict[str, Any], match_id: str, *, covers: Any, match
                           score=rating[metric], stored=rating[metric+'Grade'], expected=grade(rating[metric]),
                           **({'waived':True,'actual_passed':False,
                               'waiver_reason':'User-approved legacy Chelsea home FPX 50.0/F; delivery only'} if waived else {}))
-            excluded_records = len(source_records(item, include_extra_halves=True)) - len(records)
-            all_computed = calculate_kpis(source_records(item, include_extra_halves=True)) if excluded_records else computed
+            records_with_extra_halves = source_records(item, include_extra_halves=True)
+            excluded_records = len(records_with_extra_halves) - len(records)
+            all_computed = calculate_kpis(records_with_extra_halves) if excluded_records else computed
             if excluded_records:
                 report['warnings'].append(prefix + f'{excluded_records} H3/H4 records excluded from delivery eligibility')
             imported = imported_raw_is_authoritative(records, recording.get('legacyGiId'))
@@ -1025,7 +1026,9 @@ def build_preview(evidence: dict[str, Any], match_id: str, *, covers: Any, match
                 raise ValueError('More than ten goals; refusing truncation')
             emit('multiSheet_GOAL-시간', {**{k: v for k, v in wide.items() if '-H' not in k},
                                          **{f'GOAL{i + 1}': goals[i] if i < len(goals) else NULL for i in range(10)}})
-            build_players(evidence, item, computed, code, short_season, emit, report, covers, check)
+            build_players(evidence, item, computed, code, short_season, emit, report, covers, check,
+                          records=records, records_with_extra_halves=records_with_extra_halves,
+                          full_computed=all_computed)
         except (KeyError, ValueError, TypeError, IndexError) as exc:
             report['errors'].append(prefix + str(exc))
     failed = [c for c in report['checks'] if not c['passed']]
@@ -1212,7 +1215,8 @@ def player_tactical_participation(kpi):
     return kpi['DTM'] + kpi['DTA']
 
 
-def build_players(evidence, item, computed, code, short_season, emit, report, covers, check):
+def build_players(evidence, item, computed, code, short_season, emit, report, covers, check, *,
+                  records=None, records_with_extra_halves=None, full_computed=None):
     match, rec, side = item['match'], item['recording'], item['side']
     season, team_id, idx = season_label(match['seasonId']), rec['teamId'], code['IDX_CODE']
     league_types = {key: value.get('competitionType', 'league') for key, value in evidence.get('leagues', {}).items()}
@@ -1221,10 +1225,14 @@ def build_players(evidence, item, computed, code, short_season, emit, report, co
     missing = set(computed.player_kpis) - stats_ids
     if missing:
         report['errors'].append(f'{side}: playerStats missing active record players {sorted(missing)}')
-    records_with_extra_halves = source_records(item, include_extra_halves=True)
-    has_extra_halves = len(records_with_extra_halves) != len(source_records(item))
-    full_computed = calculate_kpis(records_with_extra_halves) if has_extra_halves else computed
-    imported = imported_raw_is_authoritative(source_records(item), rec.get('legacyGiId'))
+    if records is None:
+        records = source_records(item)
+    if records_with_extra_halves is None:
+        records_with_extra_halves = source_records(item, include_extra_halves=True)
+    has_extra_halves = len(records_with_extra_halves) != len(records)
+    if full_computed is None:
+        full_computed = calculate_kpis(records_with_extra_halves) if has_extra_halves else computed
+    imported = imported_raw_is_authoritative(records, rec.get('legacyGiId'))
     raw_players = raw_player_kpis(computed, stats_ids) if imported else {}
     for row in item['children']['playerStats']:
         value, player_id = row['data'], row['id']
@@ -2501,6 +2509,46 @@ def fail(message, code='aifootballx_validation_failed'):
     raise BackendError(message, status_code=409, code=code)
 
 
+class PreviewReadCache:
+    """Bounded, encoded snapshots owned by one preview, never by a live guard.
+
+    Serializing values both bounds retained payload memory and gives each
+    consumer a private copy. Large RAW/TACTIC collections are never cached.
+    """
+    def __init__(self, *, max_bytes=16 * 1024 * 1024, max_entry_bytes=2 * 1024 * 1024,
+                 max_entries=4096):
+        self.max_bytes, self.max_entry_bytes, self.max_entries = max_bytes, max_entry_bytes, max_entries
+        self.entries = OrderedDict()
+        self.bytes = self.hits = self.misses = 0
+
+    def get(self, key):
+        payload = self.entries.get(key)
+        if payload is None:
+            self.misses += 1
+            return None
+        self.entries.move_to_end(key)
+        self.hits += 1
+        return json.loads(payload)
+
+    def put(self, key, value):
+        payload = dump(value).encode('utf-8')
+        previous = self.entries.pop(key, None)
+        if previous is not None:
+            self.bytes -= len(previous)
+        if len(payload) > min(self.max_entry_bytes, self.max_bytes) or self.max_entries < 1:
+            return
+        while self.entries and (self.bytes + len(payload) > self.max_bytes
+                                or len(self.entries) >= self.max_entries):
+            _, old = self.entries.popitem(last=False)
+            self.bytes -= len(old)
+        self.entries[key] = payload
+        self.bytes += len(payload)
+
+    def clear(self):
+        self.entries.clear()
+        self.bytes = 0
+
+
 class SourceCapture:
     MATCH_FIXTURE_FIELDS = ('seasonId', 'leagueId', 'round', 'homeTeamId', 'awayTeamId')
 
@@ -2510,6 +2558,7 @@ class SourceCapture:
             fail('Unexpected source or destination project')
         self.documents = {}
         self.queries = []
+        self.preview_read_cache = None
 
     def set_progress_callback(self, callback):
         self._progress_callback = callback
@@ -2538,9 +2587,7 @@ class SourceCapture:
         return value.isoformat()
 
     def get(self, path):
-        snap = self.did.document(path).get(timeout=30, retry=None)
-        self.documents[path] = self.version(snap)
-        return encode(snap.to_dict()) if snap.exists else None
+        return self.get_many([path]).get(path)
 
     @staticmethod
     def query(client, path, filters):
@@ -2552,11 +2599,27 @@ class SourceCapture:
 
     def rows(self, client, path, filters=(), *, source=False, bound=20000, season_range=None, guard_target=False,
              guard_fields=None, version_filter=None):
+        filters = list(filters)
         guard = {'path': path, 'filters': list(filters), 'bound': bound, 'versions': {},
                  **({'season_range': season_range} if season_range else {}),
                  **({'fields': list(guard_fields)} if guard_fields else {}),
                  **({'database': 'target'} if guard_target else {})}
+        cache = getattr(self, 'preview_read_cache', None)
+        # Only repeatable common reads are retained. Every reused guarded
+        # query still contributes its original membership/version guard.
+        common = path in ('matches', 'leagues', 'code', 'dMST') or re.fullmatch(r'players/[^/]+/contracts', path)
+        cache_key = (dump(['rows', client.project, guard, bool(source), bool(version_filter)])
+                     if cache is not None and common and (source or guard_target or path == 'code') else None)
+        cached = cache.get(cache_key) if cache_key is not None else None
+        if cached is not None:
+            if source or guard_target:
+                self.queries.append(cached['guard'])
+            for row in cached['rows']:
+                if version_filter is not None and version_filter(row):
+                    self.documents[path + '/' + row['id']] = cached['document_versions'][row['id']]
+            return cached['rows']
         rows = []
+        document_versions = {}
         snapshots = self.query(client, path, filters).limit(bound + 1).stream(timeout=60, retry=None)
         for count, snapshot in enumerate(snapshots, 1):
             if count > bound:
@@ -2567,6 +2630,8 @@ class SourceCapture:
                     continue
                 guard['versions'].update(versions)
             row = {'id': snapshot.id, 'data': encode(snapshot.to_dict())}
+            if cache_key is not None and version_filter is not None:
+                document_versions[snapshot.id] = self.version(snapshot)
             if version_filter is not None and version_filter(row):
                 # Keep the selected document's version from the same read as
                 # its payload; a second read could accept a newer, unused body.
@@ -2574,16 +2639,32 @@ class SourceCapture:
             rows.append(row)
         if source or guard_target:
             self.queries.append(guard)
+        if cache_key is not None:
+            cache.put(cache_key, {'rows': rows, 'guard': guard, 'document_versions': document_versions})
         return rows
 
     def get_many(self, paths):
         paths = sorted(set(paths))
-        result = {}
-        for start in range(0,len(paths),100):
-            refs = [self.did.document(p) for p in paths[start:start+100]]
+        result, missing = {}, []
+        cache = getattr(self, 'preview_read_cache', None)
+        for path in paths:
+            cached = cache.get(('document', self.did.project, path)) if cache is not None else None
+            if cached is None:
+                missing.append(path)
+                continue
+            self.documents[path] = cached['version']
+            if cached['data'] is not None:
+                result[path] = cached['data']
+        for start in range(0,len(missing),100):
+            refs = [self.did.document(p) for p in missing[start:start+100]]
             for snap in self.did.get_all(refs,timeout=60,retry=None):
-                self.documents[snap.reference.path] = self.version(snap)
-                if snap.exists: result[snap.reference.path] = encode(snap.to_dict())
+                path, version = snap.reference.path, self.version(snap)
+                data = encode(snap.to_dict()) if snap.exists else None
+                self.documents[path] = version
+                if snap.exists:
+                    result[path] = data
+                if cache is not None:
+                    cache.put(('document', self.did.project, path), {'version': version, 'data': data})
         return result
 
     @staticmethod
@@ -2662,6 +2743,16 @@ class SourceCapture:
         return {team: sorted(indexes) for team, indexes in values.items()}
 
     def assert_fresh(self, guards):
+        # Freshness always reads the live database, including reference checks
+        # that call rows/get_many. A capture cache must never certify itself.
+        cache = getattr(self, 'preview_read_cache', None)
+        self.preview_read_cache = None
+        try:
+            return self._assert_fresh(guards)
+        finally:
+            self.preview_read_cache = cache
+
+    def _assert_fresh(self, guards):
         self.report_progress(0)
         document_batches = (len(guards['documents']) + 99) // 100
         work_total = max(1, document_batches + len(guards['queries']))
@@ -2809,12 +2900,9 @@ class SourceCapture:
         if not selected:
             fail('No DID matches in this scope')
         self.report_progress(5)
-        refs = [self.did.document(f'matches/{r["id"]}/recordings/{side}') for r in selected for side in ('H', 'A')]
-        recording_by_path = {}
-        for start in range(0, len(refs), 100):
-            for snap in self.did.get_all(refs[start:start + 100], timeout=60, retry=None):
-                self.documents[snap.reference.path] = self.version(snap)
-                recording_by_path[snap.reference.path] = encode(snap.to_dict()) if snap.exists else {}
+        recording_paths = [f'matches/{r["id"]}/recordings/{side}' for r in selected for side in ('H', 'A')]
+        heads = self.get_many(recording_paths)
+        recording_by_path = {path: heads.get(path, {}) for path in recording_paths}
         skipped = []
         if not scope.get('matchId') and not scope.get('unified'):
             completed = []
@@ -2870,8 +2958,9 @@ class SourceCapture:
         for item in evidence['source_recordings']:
             player_ids.update(item['recording'].get('lineup',{}))
         evidence['registration_player_ids']=sorted(player_ids)
+        profiles = self.get_many('players/' + pid for pid in player_ids)
         for player_number, pid in enumerate(sorted(player_ids), 1):
-            profile = self.get('players/' + pid)
+            profile = profiles.get('players/' + pid)
             if profile:
                 evidence['player_profiles'][pid] = profile
             evidence['player_contracts'][pid] = [dict(r['data'], _id=r['id']) for r in self.rows(self.did, f'players/{pid}/contracts', source=True, bound=500)]
@@ -2967,13 +3056,13 @@ class SourceCapture:
         teams = self.get_many('teams/' + team for team in sorted({r['data'][key]
                              for r in context for key in ('homeTeamId', 'awayTeamId')}))
         self.report_progress(20)
-        refs = [self.did.document(f'matches/{r["id"]}/recordings/{side}') for r in context for side in ('H', 'A')]
+        paths = [f'matches/{r["id"]}/recordings/{side}' for r in context for side in ('H', 'A')]
         heads = {}
-        for start in range(0, len(refs), 100):
-            for snap in self.did.get_all(refs[start:start + 100], timeout=60, retry=None):
-                self.documents[snap.reference.path] = self.version(snap)
-                heads[snap.reference.path] = encode(snap.to_dict()) or {}
-            self.report_progress(20 + 55 * min(start + 100, len(refs)) / len(refs))
+        for start in range(0, len(paths), 100):
+            batch = paths[start:start + 100]
+            values = self.get_many(batch)
+            heads.update({path: values.get(path, {}) for path in batch})
+            self.report_progress(20 + 55 * min(start + 100, len(paths)) / len(paths))
         items = [{'match_id': r['id'], 'match': r['data'], 'side': side,
                   'recording': heads[f'matches/{r["id"]}/recordings/{side}'],
                   'team_name': (teams.get('teams/' + r['data']['homeTeamId' if side == 'H' else 'awayTeamId'], {}).get('nameKr'))}
@@ -4731,6 +4820,7 @@ class DeliveryService:
 
     def run_preview(self, ident, owner, *, operation_id=None):
         if not self.store.claim(ident): return
+        read_cache = PreviewReadCache()
         try:
             job_id = operation_id or ident
             job = self.store.job(ident, owner)
@@ -4753,7 +4843,15 @@ class DeliveryService:
                 if hasattr(source, 'set_progress_callback'):
                     source.set_progress_callback(lambda value, chunk=number:
                         self.store.record_progress(ident, 80 * (chunk - 1 + value / 100) / len(scopes)))
-                report, guards = source.capture(scope, slot_path)
+                if isinstance(source, SourceCapture):
+                    source.preview_read_cache = read_cache
+                try:
+                    report, guards = source.capture(scope, slot_path)
+                finally:
+                    if isinstance(source, SourceCapture):
+                        source.preview_read_cache = None
+                logger.info('AIfootballX job_id=%s stage=capture_reuse event=stats hits=%s misses=%s cached_bytes=%s',
+                            job_id, read_cache.hits, read_cache.misses, read_cache.bytes)
                 if job['scope'].get('unified'):
                     # Verify the shared source once, plus each group's destination references.
                     guards = {'documents': guards['documents'], 'queries': guards['queries'],
@@ -4769,11 +4867,14 @@ class DeliveryService:
                                            roundsTotal=len(scopes), roundsProcessed=number)
             if hasattr(source, 'set_progress_callback'):
                 source.set_progress_callback(lambda value: self.store.record_progress(ident, 80 + 19 * value / 100))
+            read_cache.clear()
             started = log_delivery_stage(job_id, 'final_validation', scope=job['scope'])
             self.store.finalize_preview(ident, owner, source)
             log_delivery_stage(job_id, 'final_validation', started, scope=job['scope'])
         except Exception as exc:
             self.store.fail_job(ident, exc)
+        finally:
+            read_cache.clear()
 
     @staticmethod
     def require_enabled():

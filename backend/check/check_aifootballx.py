@@ -214,6 +214,14 @@ def test_number_allocation_preserves_native_gm_number_with_only_one_registered_f
     assert delivery.resolve_fixture_numbers([fixture], [], '20262027') == {fixture['id']: 7}
 
 
+def capture_batch_documents(source, paths, other_documents=lambda paths: {}):
+    """Fake clients still serve recording snapshots through the real batch reader."""
+    paths = list(paths)
+    recordings = [p for p in paths if p.startswith('matches/')]
+    return {**delivery.SourceCapture.get_many(source, recordings),
+            **other_documents([p for p in paths if not p.startswith('matches/')])}
+
+
 @pytest.mark.parametrize('legacy_excel', [False, True])
 @pytest.mark.parametrize('fractional_ratings', [False, True])
 def test_hybrid_capture_one_fixture_generates_complete_round_and_retry_is_unchanged(tmp_path, legacy_excel, fractional_ratings):
@@ -257,7 +265,7 @@ def test_hybrid_capture_one_fixture_generates_complete_round_and_retry_is_unchan
         [fixtures[5]] if client is source.did else
         existing.get('code', [{'id': str(n), **r} for n, r in enumerate(codes)]) if path == 'code' else
         existing.get(path, []))
-    source.get_many = lambda paths: {}
+    source.get_many = lambda paths: capture_batch_documents(source, paths)
     slot_file = tmp_path / 'slots.json'
     slot_file.write_text(json.dumps(slots), encoding='utf-8')
     scope = {'seasonId': '20242025', 'mode': 'aggregates', 'matchId': mid, 'sourceMode': 'auto'}
@@ -359,7 +367,7 @@ def test_progressive_aggregates_keep_defaults_add_inputs_and_are_idempotent(tmp_
                         to_dict=lambda path=r.path: heads.get(path, {})) for r in refs])
     source.target = object()
     source.rows = lambda client, path, *a, **kw: deepcopy(fixtures if client is source.did else existing.get(path, []))
-    source.get_many = lambda paths: {}
+    source.get_many = lambda paths: capture_batch_documents(source, paths)
     slot_file = tmp_path / 'slots.json'; slot_file.write_text(json.dumps(slots), encoding='utf-8')
     scope = {'seasonId': '20242025', 'mode': 'aggregates', 'roundFrom': number, 'roundTo': number, 'sourceMode': 'auto'}
     for did_count in [2, 4, 10 - sql_count]:
@@ -3226,7 +3234,7 @@ def test_streamed_aggregate_documents_equal_eager_and_keep_raw_change_guards(tmp
             return delivery.SourceCapture.rows(source, client, path, filters, **kwargs)
         return fixtures if client is source.did else code_rows if path == 'code' else []
     source.rows = rows
-    source.get_many = lambda _: {}
+    source.get_many = lambda paths: capture_batch_documents(source, paths)
     source.capture_aggregate_review_sources = lambda *_: pytest.fail('Must not retain all imported RAW')
     slot_path = tmp_path / 'slots.json'
     slot_path.write_text(json.dumps(slots), encoding='utf-8')
@@ -3469,6 +3477,67 @@ def test_extra_half_events_do_not_block_delivery_or_change_source(half):
     assert any('excluded from delivery eligibility' in warning for warning in result['warnings'])
     assert all(d['data'].get('gr_half') not in ('H3', 'H4') for d in result['documents'])
     assert evidence == before
+
+
+@pytest.mark.parametrize('extra_half', [False, True])
+def test_shared_player_kpi_calculation_preserves_complete_preview(monkeypatch, extra_half):
+    evidence, mid = preview_fixture()
+    if extra_half:
+        extra = deepcopy(evidence['source_recordings'][0]['children']['records'][0])
+        extra['id'] = 'reuse-extra-half'
+        extra['data'].update(half='H3', halfSeconds=0)
+        evidence['source_recordings'][0]['children']['records'].append(extra)
+    expected = build(evidence, mid)
+    assert expected['validation_passed'], expected['errors']
+    original = delivery.calculate_kpis
+    calls = []
+
+    def counted(records):
+        calls.append(tuple(r.id for r in records))
+        return original(records)
+
+    monkeypatch.setattr(delivery, 'calculate_kpis', counted)
+    assert build(evidence, mid) == expected
+    assert len(calls) == (3 if extra_half else 2)
+    if extra_half:
+        assert sum('reuse-extra-half' in ids for ids in calls) == 1
+
+
+@pytest.mark.parametrize('fail_second_chunk', [False, True])
+def test_preview_read_cache_is_shared_only_within_job_and_discarded_on_exit(service, fail_second_chunk):
+    svc = service[0]
+    caches = []
+
+    class CachedSource(delivery.SourceCapture):
+        def __init__(self):
+            super().__init__(SimpleNamespace(project='jpd-did'), SimpleNamespace(project='aifootballx'))
+
+        def split_scopes(self, scope):
+            return [{**scope, 'roundFrom': n, 'roundTo': n} for n in (1, 2)]
+
+        def capture(self, scope, slot_path):
+            cache = self.preview_read_cache
+            caches.append(cache)
+            if scope['roundFrom'] == 1:
+                assert cache.get('probe') is None
+                cache.put('probe', {'captured': True})
+            else:
+                assert cache.get('probe') == {'captured': True}
+                if fail_second_chunk:
+                    raise BackendError('failed capture', 409, 'aifootballx_validation_failed')
+            return Source().capture(scope, slot_path)
+
+        def assert_fresh(self, guards):
+            assert self.preview_read_cache is None
+            assert all(cache.bytes == 0 for cache in caches)
+            return super().assert_fresh(guards)
+
+    svc.source_factory = CachedSource
+    for _ in range(2):
+        job = svc.preview({'seasonId': '20232024', 'mode': 'matches'}, 'operator')
+        assert svc.store.job(job, 'operator')['state'] == ('failed' if fail_second_chunk else 'validated')
+    assert caches[0] is caches[1] and caches[2] is caches[3] and caches[0] is not caches[2]
+    assert all(not cache.entries and cache.bytes == 0 for cache in caches)
 
 
 def test_extra_half_rating_baseline_waiver_requires_the_full_raw_explanation():
@@ -4168,7 +4237,8 @@ def test_aggregate_capture_scopes_rounds_and_carries_existing_later_totals(tmp_p
             return existing.get('code') or [{'id': str(n), **r} for n, r in enumerate(codes)]
         return existing.get(path, [])
     source.rows = rows
-    source.get_many = lambda paths: {p: {'nameKr': p.split('/')[-1]} for p in paths}
+    source.get_many = lambda paths: capture_batch_documents(
+        source, paths, lambda rest: {p: {'nameKr': p.split('/')[-1]} for p in rest})
     slot_path = tmp_path / 'slots.json'
     slot_path.write_text(json.dumps(slots), encoding='utf-8')
     scope = {'seasonId': '20242025', 'mode': 'aggregates', 'roundFrom': 1, 'roundTo': 1}
@@ -4232,7 +4302,7 @@ def test_latest_round_aggregates_publish_complete_matches_and_keep_published_his
         (existing.get('code') or [{'id': str(n), **r} for n, r in enumerate(codes)]) if path == 'code' else
         existing.get(path, [])
     )
-    source.get_many = lambda paths: {}
+    source.get_many = lambda paths: capture_batch_documents(source, paths)
     slot_path = tmp_path / 'slots.json'
     slot_path.write_text(json.dumps(slots), encoding='utf-8')
     scope = {'seasonId': '20242025', 'mode': 'aggregates', 'roundFrom': 2, 'roundTo': 2, 'latest': True}
