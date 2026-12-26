@@ -19,6 +19,11 @@ const OTHER_LEAGUE = '__OTHER_LEAGUE__'
 
 const { $db, $auth } = useNuxtApp()
 const route = useRoute()
+const returnRequestId = computed(() => {
+  const value = route.query.returnRequestId
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(value) ? value : ''
+})
+const returnLeague = computed(() => route.query.returnLeague === 'LALIGA' ? 'LALIGA' : 'EPL')
 const manager = computed(() => canAccessManagement($auth.currentUser?.email))
 const { request: backendRequest } = useBackendApi()
 let newPlayerRequestId = ''
@@ -682,7 +687,8 @@ async function submitAddPlayer() {
   <div class="page">
     <div class="frame">
       <header>
-        <NuxtLink to="/manage" class="back">← 데이터 관리</NuxtLink>
+        <NuxtLink v-if="returnRequestId" :to="{ path: '/manage/player-requests', query: { approvedId: returnRequestId, league: returnLeague } }" class="back">← 선수 등록 요청으로</NuxtLink>
+        <NuxtLink v-else to="/manage" class="back">← 데이터 관리</NuxtLink>
         <h1>선수 관리</h1>
         <button class="add" @click="openAddPlayer">+ 선수 추가</button>
       </header>

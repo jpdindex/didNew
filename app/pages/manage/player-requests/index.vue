@@ -1,7 +1,10 @@
 <script setup lang="ts">
 import { doc, getDoc } from 'firebase/firestore'
 import { canAccessManagement } from '~/utils/managementAccess'
+import { FIFA_ASSOCIATIONS } from '~/data/fifaAssociations'
 import { emptyPlayerRegistration, emptyPlayerNumberChange, type PlayerRegistration, type PlayerRegistrationRequest, type PlayerNumberChange } from '~/types/playerRegistration'
+import type { PlayerDoc } from '~/types/schema'
+import { fetchPlayerContracts, type PlayerContract } from '~/utils/playerContracts'
 
 const { $auth, $db, $authReady } = useNuxtApp()
 const { request } = useBackendApi()
@@ -12,6 +15,12 @@ const filter = ref('pending')
 const listTab = ref<'requests' | 'approved'>('requests')
 const selectedLeague = ref<'EPL' | 'LALIGA'>('EPL')
 const excelSelection = ref<string[]>([])
+const expandedApprovedId = ref('')
+const approvedPlayer = ref<PlayerDoc | null>(null)
+const approvedContracts = ref<PlayerContract[]>([])
+const approvedDetailLoading = ref(false)
+const approvedDetailError = ref('')
+let approvedDetailRequestId = 0
 const loading = ref(false)
 const busy = ref(false)
 const error = ref('')
@@ -54,8 +63,73 @@ const approvedByDate = computed(() => {
   return [...groups].sort(([a], [b]) => b.localeCompare(a)).map(([day, players]) => ({ day, players }))
 })
 const selectableApproved = computed(() => approvedByDate.value.flatMap(group => group.players).filter(item => !item.excelCompletedAt))
-watch(selectedLeague, () => { excelSelection.value = [] })
+watch(selectedLeague, () => { excelSelection.value = []; closeApprovedDetail() })
+watch(listTab, closeApprovedDetail)
 const editable = computed(() => !active.value || (manager.value && active.value.status === 'pending'))
+
+const expandedApprovedItem = computed(() => items.value.find(item => item.id === expandedApprovedId.value) ?? null)
+const approvedDetail = computed(() => {
+  const item = expandedApprovedItem.value
+  if (!item || item.requestType === 'NUMBER_CHANGE') return null
+  const payload = item.payload as PlayerRegistration
+  const targetDate = payload.fromDate.replaceAll('-', '.')
+  const contract = approvedContracts.value.find(row => row.teamId === payload.teamId
+    && row.competitionType !== 'national'
+    && (!targetDate || (row.from.replaceAll('-', '.') <= targetDate && (!row.to || row.to.replaceAll('-', '.') >= targetDate))))
+  const player = approvedPlayer.value
+  const nationCode = player?.nation || payload.nation || ''
+  const association = FIFA_ASSOCIATIONS.find(row => row.code === nationCode)
+  return {
+    playerId: item.playerId || '-', name: player?.name || payload.name,
+    requestName: payload.name, nameDiffers: Boolean(player && player.name.trim() !== payload.name.trim()),
+    nameEn: player?.nameEn || payload.nameEn || '-', nameFull: player?.nameFull || payload.nameFull || '-',
+    birth: player?.birth || payload.birth || '-',
+    nation: association?.nameKr || nationCode || '-', nationEn: association?.nameEn || '-', nationCode: nationCode || '-',
+    height: player?.height != null ? `${player.height} cm` : payload.height != null ? `${payload.height} cm` : '-',
+    foot: ({ L: '왼발', R: '오른발', B: '양발' } as Record<string, string>)[player?.foot || payload.foot] || '-',
+    team: item.teamName || payload.teamId, teamId: payload.teamId,
+    league: item.leagueName || payload.leagueId, season: `${payload.seasonId.slice(0, 4)}/${payload.seasonId.slice(6)}`,
+    no: contract?.no || payload.no || '-', pos: contract?.pos || payload.pos || '-',
+    contractFrom: contract?.from || payload.fromDate || '-', contractTo: contract ? contract.to || '진행 중' : '-',
+    requestFrom: payload.fromDate || '-', kind: ({ NEW: '신규', YOUTH: '유스', TRANSFER: '이적', LOAN: '임대' } as Record<string, string>)[payload.kind] || payload.kind,
+    note: payload.note, sourceUrl: payload.sourceUrl,
+    usingRequestValues: !player || !contract,
+  }
+})
+
+function closeApprovedDetail() {
+  approvedDetailRequestId += 1
+  expandedApprovedId.value = ''
+  approvedPlayer.value = null
+  approvedContracts.value = []
+  approvedDetailLoading.value = false
+  approvedDetailError.value = ''
+}
+
+async function toggleApprovedDetail(item: PlayerRegistrationRequest) {
+  if (!item.playerId) return
+  if (expandedApprovedId.value === item.id) { closeApprovedDetail(); return }
+  const requestId = ++approvedDetailRequestId
+  expandedApprovedId.value = item.id
+  approvedPlayer.value = null
+  approvedContracts.value = []
+  approvedDetailError.value = ''
+  approvedDetailLoading.value = true
+  try {
+    const [snapshot, contracts] = await Promise.all([
+      getDoc(doc($db, 'players', item.playerId)),
+      fetchPlayerContracts($db, item.playerId),
+    ])
+    if (requestId !== approvedDetailRequestId) return
+    if (!snapshot.exists()) throw new Error('선수 DB에서 해당 p_id를 찾을 수 없습니다.')
+    approvedPlayer.value = snapshot.data() as PlayerDoc
+    approvedContracts.value = contracts
+  } catch (e) {
+    if (requestId === approvedDetailRequestId) approvedDetailError.value = e instanceof Error ? e.message : '선수 정보를 불러오지 못했습니다.'
+  } finally {
+    if (requestId === approvedDetailRequestId) approvedDetailLoading.value = false
+  }
+}
 
 watch(form, () => { duplicates.value = []; existingPlayerId.value = ''; duplicateChecked.value = false }, { deep: true })
 watch(duplicatePlayerId, () => { duplicates.value = []; existingPlayerId.value = ''; duplicateChecked.value = false })
@@ -205,18 +279,27 @@ function goBack() {
   router.replace(target)
 }
 
-function goToPlayer(item: PlayerRegistrationRequest) {
-  if (!manager.value || !item.playerId) return
-  void router.push({ path: '/manage/players', query: { playerId: item.playerId } })
-}
-
 onMounted(async () => {
   await $authReady
+  const approvedId = String(route.query.approvedId || '')
+  if (approvedId && manager.value) {
+    listTab.value = 'approved'
+    selectedLeague.value = route.query.league === 'LALIGA' ? 'LALIGA' : 'EPL'
+  }
   await load()
   const requestId = String(route.query.requestId || '')
   if (requestId) {
     const item = items.value.find(row => row.id === requestId)
     if (item) open(item)
+  } else if (approvedId && manager.value) {
+    const item = items.value.find(row => row.id === approvedId && row.status === 'approved' && row.requestType !== 'NUMBER_CHANGE')
+    if (item) {
+      selectedLeague.value = item.payload.leagueId === 'LALIGA' ? 'LALIGA' : 'EPL'
+      await nextTick()
+      void toggleApprovedDetail(item)
+      await nextTick()
+      document.getElementById(`approved-detail-${item.id}`)?.scrollIntoView({ block: 'center' })
+    }
   } else if (route.query.matchId) await startNew()
 })
 watch(() => route.query.requestId, async value => {
@@ -285,7 +368,55 @@ watch(() => route.query.requestId, async value => {
       <template v-else-if="manager">
         <div class="excelToolbar"><div><strong>엑셀 정리</strong><span>{{ selectableApproved.length }}명 대기 · {{ excelSelection.length }}명 선택</span></div><button class="primary" :disabled="busy || !excelSelection.length" @click="completeExcel">선택한 선수 엑셀 완료</button></div>
         <p v-if="!approvedByDate.length" class="empty">이 리그에 등록 완료된 선수가 없습니다.</p>
-        <section v-for="group in approvedByDate" :key="group.day" class="dateGroup"><div class="dateGroupHead"><h3>{{ group.day }}</h3><span>{{ group.players.length }}명 등록</span></div><div class="approvedCards"><div v-for="item in group.players" :key="item.id" class="approvedRow" :class="{ excelDone: item.excelCompletedAt, isSelected: excelSelection.includes(item.id) }"><label v-if="!item.excelCompletedAt" class="selectionControl"><input v-model="excelSelection" type="checkbox" :value="item.id" :disabled="busy" :aria-label="`${playerLabel(item)} 엑셀 정리 선택`"><span class="selectionBox" aria-hidden="true">✓</span></label><span v-else class="doneMark" aria-label="엑셀 완료">✓</span><button class="approvedPlayer" :disabled="busy" :aria-label="`${playerLabel(item)} 선수 관리에서 보기`" @click="goToPlayer(item)"><span><strong>{{ playerLabel(item) }}</strong><small>p_id {{ item.playerId }} · {{ item.teamName }} · {{ item.payload.seasonId.slice(0, 4) }}/{{ item.payload.seasonId.slice(6) }}</small><small>요청자: {{ item.requestedName || '정보 없음' }} · 요청 일시: {{ formatDateTime(item.createdAt) }}</small></span><span class="approvedRowEnd"><span v-if="item.excelCompletedAt" class="excelDonePill">엑셀 완료</span><span v-else class="excelPendingPill">엑셀 대기</span><span class="rowArrow" aria-hidden="true">→</span></span></button></div></div></section>
+        <section v-for="group in approvedByDate" :key="group.day" class="dateGroup">
+          <div class="dateGroupHead"><h3>{{ group.day }}</h3><span>{{ group.players.length }}명 등록</span></div>
+          <div class="approvedCards">
+            <div v-for="item in group.players" :key="item.id" class="approvedEntry">
+              <div class="approvedRow" :class="{ excelDone: item.excelCompletedAt, isSelected: excelSelection.includes(item.id), isExpanded: expandedApprovedId === item.id }">
+                <label v-if="!item.excelCompletedAt" class="selectionControl"><input v-model="excelSelection" type="checkbox" :value="item.id" :disabled="busy" :aria-label="`${playerLabel(item)} 엑셀 정리 선택`"><span class="selectionBox" aria-hidden="true">✓</span></label>
+                <span v-else class="doneMark" aria-label="엑셀 완료">✓</span>
+                <button class="approvedPlayer" :disabled="busy" :aria-expanded="expandedApprovedId === item.id" :aria-controls="`approved-detail-${item.id}`" :aria-label="`${playerLabel(item)} 등록 정보 ${expandedApprovedId === item.id ? '접기' : '펼치기'}`" @click="toggleApprovedDetail(item)">
+                  <span><strong>{{ playerLabel(item) }}</strong><small>p_id {{ item.playerId }} · {{ item.teamName }} · {{ item.payload.seasonId.slice(0, 4) }}/{{ item.payload.seasonId.slice(6) }}</small><small>요청자: {{ item.requestedName || '정보 없음' }} · 요청 일시: {{ formatDateTime(item.createdAt) }}</small></span>
+                  <span class="approvedRowEnd"><span v-if="item.excelCompletedAt" class="excelDonePill">엑셀 완료</span><span v-else class="excelPendingPill">엑셀 대기</span><span class="rowArrow" aria-hidden="true">{{ expandedApprovedId === item.id ? '⌄' : '→' }}</span></span>
+                </button>
+              </div>
+              <section v-if="expandedApprovedId === item.id && approvedDetail" :id="`approved-detail-${item.id}`" class="approvedDetail" :aria-label="`${playerLabel(item)} 등록 선수 정보`">
+                <div class="approvedDetailHead">
+                  <div><strong>{{ approvedDetail.name }} 등록 선수 정보</strong><span>p_id {{ approvedDetail.playerId }}</span></div>
+                  <div class="approvedDetailActions">
+                    <NuxtLink class="approvedManageLink" :to="{ path: '/manage/players', query: { playerId: item.playerId, returnRequestId: item.id, returnLeague: selectedLeague } }">선수 관리에서 열기 ↗</NuxtLink>
+                    <button type="button" @click="closeApprovedDetail">접기</button>
+                  </div>
+                </div>
+                <p v-if="approvedDetailLoading" class="approvedDetailNotice">선수 DB 정보를 불러오는 중입니다.</p>
+                <template v-else>
+                  <p v-if="approvedDetailError" class="approvedDetailError">DB 조회 실패: {{ approvedDetailError }} · 아래는 승인 요청 값입니다.</p>
+                  <p v-else-if="approvedDetail.usingRequestValues" class="approvedDetailNotice">DB에서 확인되지 않은 항목은 승인 요청 값으로 표시합니다.</p>
+                  <p v-if="approvedDetail.nameDiffers" class="approvedNameDifference">요청서 이름 <strong>{{ approvedDetail.requestName }}</strong> → 현재 선수 DB 이름 <strong>{{ approvedDetail.name }}</strong>. 아래 ‘이름’은 현재 DB 값입니다.</p>
+                  <dl class="approvedDetailGrid">
+                    <div><dt>p_id</dt><dd>{{ approvedDetail.playerId }}</dd></div>
+                    <div><dt>이름</dt><dd>{{ approvedDetail.name }}</dd></div>
+                    <div><dt>영문 약칭</dt><dd>{{ approvedDetail.nameEn }}</dd></div>
+                    <div><dt>영문 전체 이름</dt><dd>{{ approvedDetail.nameFull }}</dd></div>
+                    <div><dt>생년월일</dt><dd>{{ approvedDetail.birth }}</dd></div>
+                    <div><dt>국적</dt><dd>{{ approvedDetail.nation }}</dd></div>
+                    <div><dt>국가명(영문)</dt><dd>{{ approvedDetail.nationEn }}</dd></div>
+                    <div><dt>FIFA 코드</dt><dd>{{ approvedDetail.nationCode }}</dd></div>
+                    <div><dt>키</dt><dd>{{ approvedDetail.height }}</dd></div>
+                    <div><dt>주발</dt><dd>{{ approvedDetail.foot }}</dd></div>
+                    <div><dt>리그 · 시즌</dt><dd>{{ approvedDetail.league }} · {{ approvedDetail.season }}</dd></div>
+                    <div><dt>소속팀</dt><dd>{{ approvedDetail.team }} <small>({{ approvedDetail.teamId }})</small></dd></div>
+                    <div><dt>등번호 · 포지션</dt><dd>{{ approvedDetail.no }}번 · {{ approvedDetail.pos }}</dd></div>
+                    <div><dt>소속 시작 · 종료</dt><dd>{{ approvedDetail.contractFrom }} ~ {{ approvedDetail.contractTo }}</dd></div>
+                    <div><dt>등록 유형 · 요청 적용일</dt><dd>{{ approvedDetail.kind }} · {{ approvedDetail.requestFrom }}</dd></div>
+                    <div v-if="approvedDetail.note" class="approvedDetailWide"><dt>추가 설명</dt><dd>{{ approvedDetail.note }}</dd></div>
+                    <div v-if="approvedDetail.sourceUrl" class="approvedDetailWide"><dt>참고 링크</dt><dd><a v-if="/^https?:\/\//i.test(approvedDetail.sourceUrl)" :href="approvedDetail.sourceUrl" target="_blank" rel="noopener noreferrer">참고 자료 열기 ↗</a><span v-else>{{ approvedDetail.sourceUrl }}</span></dd></div>
+                  </dl>
+                </template>
+              </section>
+            </div>
+          </div>
+        </section>
       </template>
     </section>
   </main>
@@ -361,9 +492,32 @@ button,select,textarea{border-color:#3c5064;background:#233448;color:#edf0f3}
 .approvedRow{border-color:#3b5064;background:#23364a}
 .approvedRow.isSelected{border-color:#bd9a57;background:#304255}
 .approvedRow.excelDone{border-color:#35495c;background:#1e2e3e}
+.approvedRow.isExpanded{border-color:#708da2;border-radius:10px 10px 0 0}
+.approvedRow.excelDone.isExpanded{opacity:1}
+.approvedDetail{padding:17px 20px 19px 49px;border:1px solid #708da2;border-top:0;border-radius:0 0 10px 10px;background:#1a2939}
+.approvedDetailHead{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}
+.approvedDetailHead>div:first-child{display:flex;align-items:baseline;flex-wrap:wrap;gap:8px 14px}
+.approvedDetailHead strong{font-size:15px;color:#edf3f7}
+.approvedDetailHead span{font-size:12px;color:#9fb6c7}
+.approvedDetailHead button{padding:5px 10px;font-size:12px}
+.approvedDetailHead .approvedDetailActions{display:flex;align-items:center;gap:8px}
+.approvedDetailHead .approvedManageLink{display:inline-flex;align-items:center;padding:6px 10px;border:1px solid #647f95;border-radius:6px;background:#263b50;color:#d8e9f5;text-decoration:none;font-size:12px;font-weight:700}
+.approvedDetailHead .approvedManageLink:hover{border-color:#9cb7ca;background:#304a62}
+.approvedDetailNotice,.approvedDetailError{margin:11px 0 0;font-size:12px}
+.approvedDetailError{color:#ffc4b9}
+.approvedNameDifference{margin:12px 0 0;padding:8px 11px;border:1px solid #7c6745;border-radius:6px;background:#3a3227;color:#eed9af;font-size:12px}
+.approvedNameDifference strong{color:#fff0ce}
+.approvedDetailGrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:15px 18px;margin:17px 0 0}
+.approvedDetailGrid>div{min-width:0}
+.approvedDetailGrid dt{margin-bottom:5px;color:#93a9ba;font-size:11px;font-weight:700}
+.approvedDetailGrid dd{margin:0;color:#edf3f7;font-size:13px;font-weight:650;overflow-wrap:anywhere}
+.approvedDetailGrid dd small{color:#a8bdcb;font-size:11px}
+.approvedDetailGrid .approvedDetailWide{grid-column:1/-1}
+.approvedDetailGrid .approvedDetailWide dd{white-space:pre-wrap}
 .selectionControl input:checked+.selectionBox{border-color:#d1aa61;background:#d1aa61;color:#1b2733}
 .excelDonePill{color:#a5c7aa}
 .excelPendingPill{color:#e5bd79}
 .empty{border-color:#465b70;background:#1d2f41;color:#b1c2d0}
-@media(max-width:750px){.pageHero{align-items:stretch;flex-direction:column;min-height:0}.heroSide{margin-left:0}.listIntro{align-items:flex-start;flex-direction:column}.refreshButton{align-self:flex-end}.requestCard{align-items:flex-start}.requestCardEnd{flex-direction:column;gap:6px}.approvedPlayer{align-items:flex-start;flex-direction:column}.approvedRowEnd{align-self:flex-end}.excelToolbar{align-items:flex-start;flex-direction:column}.leagueSectionTitle{flex-direction:column;gap:2px}}
+@media(max-width:750px){.pageHero{align-items:stretch;flex-direction:column;min-height:0}.heroSide{margin-left:0}.listIntro{align-items:flex-start;flex-direction:column}.refreshButton{align-self:flex-end}.requestCard{align-items:flex-start}.requestCardEnd{flex-direction:column;gap:6px}.approvedPlayer{align-items:flex-start;flex-direction:column}.approvedRowEnd{align-self:flex-end}.excelToolbar{align-items:flex-start;flex-direction:column}.leagueSectionTitle{flex-direction:column;gap:2px}.approvedDetail{padding:16px}.approvedDetailGrid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:480px){.approvedDetailGrid{grid-template-columns:1fr}}
 </style>
